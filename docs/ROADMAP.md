@@ -1,0 +1,36 @@
+# Roadmap
+
+The first session built the foundation on `main`: the USGS fetch tool and a
+1,000-event extract, GeoJSON parsing and tiles, the consistent-hash ring, the
+LWW store with id-alias merging, quorum replication over an HTTP API, an
+in-process cluster, `quakectl run` and `quakectl bench`, and CI.
+
+Everything else lands one pull request per item, in this order. Each item
+comes with its own tests.
+
+1. Seeded fault-injecting transport (`internal/chaos`).
+2. Hinted handoff for unreachable replicas.
+3. Read repair on quorum reads.
+4. Merkle-tree anti-entropy between replicas.
+5. LWW merge property tests and a derived-revision replay (labelled as derived).
+6. SWIM-style gossip membership with failure detection.
+7. Ring rebalancing and tile handoff on membership change.
+8. `quakectl chaos`: partition, heal and crash scenarios; convergence p50/p99
+   over 50 seeds; lost acknowledged writes.
+9. Stale-read rate and read availability by quorum setting during a split.
+10. Live USGS feed polling with If-Modified-Since and backoff.
+11. Upstream load: tile-owned polling against independent pollers.
+12. `GET /query?bbox=&minmag=` and `/metrics`.
+13. OpenAPI 3 spec and a contract test.
+14. `quakectl serve`, Dockerfile and a 5-node docker compose cluster.
+15. `quakectl status` and `quakectl top`.
+16. Screenshots of `quakectl top` and the chaos timeline.
+17. Results on the full January 2024 month.
+18. Updated architecture diagram and module table.
+19. CHANGELOG.md and a README CI badge.
+20. "What I learned" and "Next steps" in the README.
+21. v1.0.0 release with binaries.
+
+Rules that carry over: every number in the README comes from a command in this
+repo run on the committed or re-fetched USGS data; derived or synthetic data
+is labelled as such; `go test -race ./...` passes before each merge.

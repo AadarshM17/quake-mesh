@@ -1,7 +1,170 @@
 # quake-mesh
 
-A small replicated store for USGS earthquake events, written in Go. Nodes split
-the world into 1-degree tiles with a consistent-hash ring, copy each write to
-several replicas with a write quorum, and answer reads with a read quorum.
+A small replicated store for USGS earthquake events, written in Go with only
+the standard library. Nodes split the world into 1-degree tiles with a
+consistent-hash ring, copy every write to N replicas over a JSON/HTTP API, and
+answer reads with a read quorum.
 
-Work in progress. See [docs/DESIGN.md](docs/DESIGN.md) for the plan.
+This is the foundation of the project. Gossip membership, anti-entropy, hinted
+handoff and the chaos harness described in [docs/DESIGN.md](docs/DESIGN.md)
+are not built yet; [docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
+
+![Real output of quakectl run and quakectl bench](docs/quakectl-run.png)
+
+## Problem
+
+Teams that poll the public USGS earthquake API from several servers end up
+repeating each other's requests, storing the same event more than once, and
+disagreeing after USGS revises an event or merges reports from different
+seismic networks. quake-mesh gives each node a set of tiles to own, replicates
+each event to several nodes, and keeps one record per quake even when it
+arrives under different network ids. The longer-term question, from the design
+doc: after partitions and crashes, does a leaderless store converge to one
+correct event set, and how fast?
+
+## Approach
+
+- **Data**: real events from the USGS FDSN Event Web Service, January 2024,
+  magnitude 2.5 and up. A 1,000-event extract is committed so everything runs
+  offline. Sources, licence and retrieval date are in [docs/DATA.md](docs/DATA.md).
+- **Placement**: each event maps to the 1-degree tile containing its
+  epicentre. A consistent-hash ring (FNV-1a plus a splitmix64 finaliser, 128
+  virtual nodes per member) gives each tile an ordered owner list. The first
+  owner is the primary, the node that ingests that tile.
+- **Replication**: any node can coordinate. A write goes to all N owners of the
+  tile and returns after W acknowledgements; a read asks the owners and returns
+  the newest of the first R replies. With N=3, W=2, R=2 the read and write sets
+  always overlap.
+- **Conflict handling**: each event is a last-writer-wins register ordered by
+  the USGS `updated` time, then the writing node's id, then the event id.
+  Records that share any id from the USGS `ids` field are folded into one
+  record that keeps the newest version and all ids as aliases. The result
+  depends only on which records a store has seen, not their order (tested by
+  shuffling the extract five ways).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    USGS[(USGS FDSN query<br/>Jan 2024, M2.5+)] -->|cmd/fetchusgs| X[testdata extract<br/>1,000 events]
+    X --> P[ingest<br/>GeoJSON parse, tile]
+    P --> RP[replay<br/>time order, per-tile queues]
+    RP -->|PUT /events/id<br/>to tile primary| N1
+
+    subgraph cluster [in-process cluster, real HTTP on loopback]
+      N1[node n1<br/>api + coordinator + store]
+      N2[node n2]
+      N3[node n3]
+      N4[node n4]
+      N5[node n5]
+    end
+
+    N1 -->|PUT /replica/events/id<br/>wait for W acks| N2
+    N1 -->|PUT /replica/events/id| N3
+    RING[ring<br/>tile -> N owners] -.-> N1
+    Q[quakectl run / bench] -->|GET /events/id?tile=<br/>R replies| N4
+```
+
+| Package | Responsibility |
+|---|---|
+| `cmd/fetchusgs` | Download the USGS query and write the trimmed extract |
+| `internal/ingest` | Parse and validate GeoJSON features, normalise ids, map to tiles |
+| `internal/ring` | Consistent-hash ring with virtual nodes |
+| `internal/store` | Per-node LWW store with id-alias merging and a tile index |
+| `internal/replicate` | Quorum write fan-out and quorum reads over a `Transport` interface |
+| `internal/api` | Node HTTP routes and the client nodes use to call each other |
+| `internal/cluster` | Start N nodes in one process, each on its own loopback port |
+| `internal/replay` | Feed events in origin-time order through each tile's primary |
+| `internal/stats` | Nearest-rank percentiles for the measurements |
+| `cmd/quakectl` | `run` (replay and verify) and `bench` (latency) |
+
+Node API:
+
+| Route | What it does |
+|---|---|
+| `PUT /events/{id}` | Client write. The receiving node computes the tile and coordinates a quorum write. 503 if fewer than W replicas acknowledge. |
+| `GET /events/{id}?tile=T` | Quorum read. `tile` is required because placement is by tile. 404 if no replica has it. |
+| `PUT /replica/events/{id}` | Store a record in this node only (called by coordinators). |
+| `GET /replica/events/{id}` | Read this node's local copy. |
+| `GET /tiles/{tile}/events` | This node's local records for one tile. |
+| `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for. |
+
+## Results
+
+All numbers below were produced on 2026-12-18 by the commands shown, on an
+Apple M3 Ultra, with the committed 1,000-event extract. Latency numbers are
+loopback HTTP inside one process, so they measure the code path, not a network.
+
+`go run ./cmd/quakectl run` (5 nodes, N=3, W=2, R=2):
+
+- 1,000 quorum writes, 0 failed, in 0.154 s.
+- 3,000 replica copies: every event on exactly 3 nodes.
+- 1,000 of 1,000 quorum reads, each sent to a different node in turn, returned
+  the replayed revision.
+- Primary tiles per node ranged from 11,952 to 15,145 out of 64,800 (fair share
+  12,960), so the busiest node owns 17% more tiles than its fair share.
+
+`go run ./cmd/quakectl bench` (5 nodes, N=3, W=2, R=2, 8 clients, 3 passes over
+the extract):
+
+| operation | ops | failed | ops/s | p50 | p99 | mean |
+|---|---|---|---|---|---|---|
+| quorum write | 3000 | 0 | 7076 | 0.91 ms | 2.73 ms | 1.01 ms |
+| quorum read | 3000 | 0 | 4981 | 1.48 ms | 3.89 ms | 1.60 ms |
+
+The write passes after the first rewrite identical records, so the stores do
+not change, but each write still fans out to 3 replicas and waits for 2.
+Numbers move from run to run; the screenshot above is the same run.
+
+`go test -run '^$' -bench . -benchtime 2000x ./internal/cluster ./internal/ring ./internal/store`
+(single client, sequential):
+
+| benchmark | ns/op |
+|---|---|
+| BenchmarkQuorumWrite (HTTP, N=3, W=2) | 158,444 |
+| BenchmarkQuorumRead (HTTP, N=3, R=2) | 173,314 |
+| BenchmarkOwners (ring lookup, 3 owners) | 266.7 |
+| BenchmarkPut (store) | 2,205 |
+
+A bug found by the benchmark: the peer client did not drain response bodies,
+so every replica write opened a new TCP connection and the read benchmark ran
+out of local ports. After the fix, `quakectl bench` write p50 went from 1.76 ms
+to 1.03 ms on the same machine. `TestClientReusesConnections` guards it.
+
+## How to run
+
+Needs Go 1.22 or newer. No other dependencies.
+
+```sh
+go test -race ./...                 # unit, HTTP and end-to-end tests
+go run ./cmd/quakectl run           # replay the extract into 5 nodes and verify
+go run ./cmd/quakectl bench         # latency and throughput
+go run ./cmd/quakectl run -nodes 7 -n 3 -w 1 -r 1   # other cluster shapes
+
+go run ./cmd/fetchusgs              # re-download the extract (network needed)
+scripts/screenshot.sh /path/to/chrome   # re-render docs/quakectl-run.png
+```
+
+CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
+20 seconds of fuzzing on the GeoJSON parser, `quakectl run` and one round of
+`quakectl bench` on every push and pull request.
+
+## Limitations
+
+- No failure handling beyond quorums yet: a replica that misses a write stays
+  stale until something rewrites it. Hinted handoff, read repair and Merkle
+  anti-entropy are planned.
+- Membership is static. The ring is built once from the node list; there is no
+  gossip or failure detection yet.
+- Reads need the tile. If USGS moves an event across a tile boundary in a
+  revision, the old copy stays on the old tile's replicas.
+- Id-alias merging only happens on nodes that hold both records, so two
+  network reports that land in different tiles are not merged.
+- The committed extract holds only the latest revision of each event (the
+  historical query does not return older ones), so the run above exercises no
+  revisions. The store's order-independence test uses derived older versions,
+  labelled as derived in the test.
+- All nodes run in one process on loopback. There is no multi-process or
+  container deployment yet, and latency numbers do not include a real network.
+- Tile ownership is uneven at 128 virtual nodes (up to 17% over fair share in
+  the run above).
