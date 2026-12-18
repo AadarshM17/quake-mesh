@@ -34,6 +34,9 @@ func TestStartServesStatus(t *testing.T) {
 	if st.Node != "n2" || len(st.Members) != 3 || st.Config.N != 3 {
 		t.Fatalf("status %+v", st)
 	}
+	if st.Hints == nil || st.Hints.Max != replicate.DefaultMaxHints || st.Hints.Pending != 0 {
+		t.Fatalf("hint status %+v", st.Hints)
+	}
 }
 
 func benchEvent(i int) ingest.Event {

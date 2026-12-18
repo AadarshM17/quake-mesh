@@ -5,8 +5,8 @@ the standard library. Nodes split the world into 1-degree tiles with a
 consistent-hash ring, copy every write to N replicas over a JSON/HTTP API, and
 answer reads with a read quorum.
 
-This is the foundation of the project plus a seeded fault injector. Gossip
-membership, anti-entropy, hinted handoff and the `quakectl chaos` scenarios
+This is the foundation of the project plus a seeded fault injector and hinted
+handoff. Gossip membership, read repair, anti-entropy and the `quakectl chaos` scenarios
 described in [docs/DESIGN.md](docs/DESIGN.md) are not built yet;
 [docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
 
@@ -35,7 +35,8 @@ correct event set, and how fast?
 - **Replication**: any node can coordinate. A write goes to all N owners of the
   tile and returns after W acknowledgements; a read asks the owners and returns
   the newest of the first R replies. With N=3, W=2, R=2 the read and write sets
-  always overlap.
+  always overlap. A replica that misses a write gets a hint on the
+  coordinator, which hands the write over once that replica answers again.
 - **Conflict handling**: each event is a last-writer-wins register ordered by
   the USGS `updated` time, then the writing node's id, then the event id.
   Records that share any id from the USGS `ids` field are folded into one
@@ -72,7 +73,7 @@ flowchart LR
 | `internal/ingest` | Parse and validate GeoJSON features, normalise ids, map to tiles |
 | `internal/ring` | Consistent-hash ring with virtual nodes |
 | `internal/store` | Per-node LWW store with id-alias merging and a tile index |
-| `internal/replicate` | Quorum write fan-out and quorum reads over a `Transport` interface |
+| `internal/replicate` | Quorum write fan-out and quorum reads over a `Transport` interface; bounded hinted handoff |
 | `internal/api` | Node HTTP routes and the client nodes use to call each other |
 | `internal/cluster` | Start N nodes in one process, each on its own loopback port |
 | `internal/replay` | Feed events in origin-time order through each tile's primary |
@@ -89,7 +90,7 @@ Node API:
 | `PUT /replica/events/{id}` | Store a record in this node only (called by coordinators). |
 | `GET /replica/events/{id}` | Read this node's local copy. |
 | `GET /tiles/{tile}/events` | This node's local records for one tile. |
-| `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for. |
+| `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for, and hint counters (`pending`, `max`, `stored`, `delivered`, `dropped`, `byTarget`). |
 
 ## Results
 
@@ -158,6 +159,34 @@ nodes, k)` produces partition, heal, crash and restart steps.
   least two of its tile's owners were on the coordinator's side. An isolated
   n1 acknowledged none of 100 writes, and all 1,000 succeeded after the heal.
 
+### Hinted handoff
+
+When a replica put fails (refused, dropped, timed out), the coordinator keeps
+a hint: the target node and the record. It keeps one hint per target and
+event id, the newest version, and at most `MaxHints` in total (default
+10,000 per node); a hint past the bound is refused and counted as `dropped`.
+Every node retries its hints every `HandoffInterval` (default 100 ms) and
+stops a pass at a target's first failure. Counters are in `/cluster/status`.
+
+`go test -race -count=1 -v -run Hint ./internal/chaos`, two runs on the same
+machine, 5-node HTTP cluster, N=3, W=2, chaos seed 7 with 5% of replica
+messages dropped, n3 crashed for writes 200 to 799 of the 1,000-event extract,
+coordinators rotating over the live nodes, handoff every 20 ms:
+
+- 960 of 1,000 writes acknowledged, 40 failed (a write fails when fewer
+  than two owners take it: n3 down plus a dropped message, or two drops).
+- When n3 came back it was missing 332 (first run) and 333 (second run) of
+  the acknowledged writes it owns. The background third put of each write can
+  finish after the client's reply, so that count moves by one or two.
+- 489 hints stored and 489 delivered in both runs, 0 dropped. Pending hints
+  across the cluster reached 0 about 0.9 s after the last write (896 ms and
+  898 ms).
+- Afterwards every owner of every acknowledged write, n3 included, held it at
+  the acknowledged version or newer: 0 lost acknowledged writes, with no
+  read repair or anti-entropy involved.
+- With the bound set to 25 and n3 down for all 1,000 writes, each of the
+  other four nodes held 25 pending hints (100 in total) and refused 490.
+
 ## How to run
 
 Needs Go 1.22 or newer. No other dependencies.
@@ -182,9 +211,12 @@ CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
   a message already delayed when a partition starts is still delivered. A
   crash only cuts a node off: its store keeps its data, and a crashed node
   can still store its own copy if a client writes through it.
-- No failure handling beyond quorums yet: a replica that misses a write stays
-  stale until something rewrites it. Hinted handoff, read repair and Merkle
-  anti-entropy are planned.
+- Hints live in coordinator memory: a coordinator that restarts, or a hint
+  refused at the bound, leaves the replica stale until something rewrites it.
+  Read repair and Merkle anti-entropy, planned next, close that gap.
+- A hint is stored on any failed put, including a timeout where the replica
+  did store the record; redelivery is then a harmless duplicate. Writes that
+  missed W are hinted too, so a failed client write can still land later.
 - Membership is static. The ring is built once from the node list; there is no
   gossip or failure detection yet.
 - Reads need the tile. If USGS moves an event across a tile boundary in a

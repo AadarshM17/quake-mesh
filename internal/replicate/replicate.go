@@ -51,6 +51,9 @@ type Coordinator struct {
 	Local     *store.Store
 	Transport Transport
 	Config    Config
+	// Hints, if set, keeps writes a replica missed so DeliverHints can
+	// hand them over once it answers again (hinted handoff).
+	Hints *Hints
 }
 
 // WriteResult reports how a write went.
@@ -107,7 +110,8 @@ func (c *Coordinator) get(ctx context.Context, node, id string) (store.Record, b
 
 // Write sends r to every owner of its tile and returns once W have stored
 // it. Writes to the remaining owners carry on in the background and are not
-// cancelled when ctx is.
+// cancelled when ctx is. Each owner that fails gets a hint when c.Hints is
+// set, whether or not the write reached its quorum.
 func (c *Coordinator) Write(ctx context.Context, r store.Record) (WriteResult, error) {
 	owners, err := c.owners(r.Event.Tile, c.Config.W)
 	res := WriteResult{Replicas: owners}
@@ -117,7 +121,13 @@ func (c *Coordinator) Write(ctx context.Context, r store.Record) (WriteResult, e
 	bg := context.WithoutCancel(ctx)
 	ch := make(chan reply, len(owners)) // buffered: late replies never block
 	for _, n := range owners {
-		go func(n string) { ch <- reply{node: n, err: c.put(bg, n, r)} }(n)
+		go func(n string) {
+			err := c.put(bg, n, r)
+			if err != nil && c.Hints != nil {
+				c.Hints.Add(n, r)
+			}
+			ch <- reply{node: n, err: err}
+		}(n)
 	}
 	var errs []error
 	for range owners {
