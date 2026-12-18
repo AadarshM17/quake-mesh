@@ -1,0 +1,153 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sync"
+
+	"github.com/AadarshM17/quake-mesh/internal/ingest"
+	"github.com/AadarshM17/quake-mesh/internal/replicate"
+	"github.com/AadarshM17/quake-mesh/internal/store"
+)
+
+// Client calls node APIs. As a replicate.Transport it resolves node ids to
+// base URLs through its peer table.
+type Client struct {
+	HTTP  *http.Client
+	mu    sync.RWMutex
+	peers map[string]string // node id -> base URL, e.g. http://127.0.0.1:7001
+}
+
+// NewClient returns a client with the given peer table.
+func NewClient(hc *http.Client, peers map[string]string) *Client {
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	c := &Client{HTTP: hc, peers: map[string]string{}}
+	for k, v := range peers {
+		c.peers[k] = v
+	}
+	return c
+}
+
+// SetPeer adds or replaces a node's address.
+func (c *Client) SetPeer(node, baseURL string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.peers[node] = baseURL
+}
+
+func (c *Client) addr(node string) (string, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	a, ok := c.peers[node]
+	if !ok {
+		return "", fmt.Errorf("unknown node %q", node)
+	}
+	return a, nil
+}
+
+var _ replicate.Transport = (*Client)(nil)
+
+// PutReplica stores r in node's local store.
+func (c *Client) PutReplica(ctx context.Context, node string, r store.Record) error {
+	base, err := c.addr(node)
+	if err != nil {
+		return err
+	}
+	_, err = c.do(ctx, http.MethodPut, base+"/replica/events/"+url.PathEscape(r.Event.ID), r, nil)
+	return err
+}
+
+// GetReplica reads id from node's local store.
+func (c *Client) GetReplica(ctx context.Context, node, id string) (store.Record, bool, error) {
+	base, err := c.addr(node)
+	if err != nil {
+		return store.Record{}, false, err
+	}
+	var r store.Record
+	code, err := c.do(ctx, http.MethodGet, base+"/replica/events/"+url.PathEscape(id), nil, &r)
+	if code == http.StatusNotFound {
+		return store.Record{}, false, nil
+	}
+	if err != nil {
+		return store.Record{}, false, err
+	}
+	return r, true, nil
+}
+
+// WriteEvent asks the node at base to coordinate a quorum write.
+func (c *Client) WriteEvent(ctx context.Context, base string, ev ingest.Event) (replicate.WriteResult, error) {
+	var res replicate.WriteResult
+	_, err := c.do(ctx, http.MethodPut, base+"/events/"+url.PathEscape(ev.ID), ev, &res)
+	return res, err
+}
+
+// ReadEvent asks the node at base to coordinate a quorum read. A missing
+// event returns Found=false and no error.
+func (c *Client) ReadEvent(ctx context.Context, base string, tile ingest.Tile, id string) (replicate.ReadResult, error) {
+	var res replicate.ReadResult
+	u := base + "/events/" + url.PathEscape(id) + "?tile=" + url.QueryEscape(string(tile))
+	code, err := c.do(ctx, http.MethodGet, u, nil, &res)
+	if code == http.StatusNotFound {
+		return res, nil
+	}
+	return res, err
+}
+
+// Status fetches GET /cluster/status from the node at base.
+func (c *Client) Status(ctx context.Context, base string) (Status, error) {
+	var st Status
+	_, err := c.do(ctx, http.MethodGet, base+"/cluster/status", nil, &st)
+	return st, err
+}
+
+// do sends a JSON request and decodes a 2xx response into out. Any other
+// status is an error carrying the server's error message; a 404 body is still
+// decoded into out when it parses.
+func (c *Client) do(ctx context.Context, method, u string, in, out any) (int, error) {
+	var body io.Reader
+	if in != nil {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return 0, err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, body)
+	if err != nil {
+		return 0, err
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 == 2 {
+		if out != nil {
+			if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+				return resp.StatusCode, fmt.Errorf("%s %s: decode: %w", method, u, err)
+			}
+		}
+		return resp.StatusCode, nil
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusNotFound && out != nil {
+		_ = json.Unmarshal(raw, out) // a quorum read's 404 still carries the result
+	}
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(raw, &e) == nil && e.Error != "" {
+		return resp.StatusCode, fmt.Errorf("%s %s: %s: %s", method, u, resp.Status, e.Error)
+	}
+	return resp.StatusCode, fmt.Errorf("%s %s: %s", method, u, resp.Status)
+}
