@@ -28,6 +28,9 @@ func dispatch(args []string, out io.Writer) error {
 	case "run":
 		_, err := runCmd(args[1:], out)
 		return err
+	case "bench":
+		_, err := benchCmd(args[1:], out)
+		return err
 	case "help", "-h", "--help":
 		usage(out)
 		return nil
@@ -42,5 +45,6 @@ func usage(w io.Writer) {
 
 commands:
   run     replay a USGS extract into an in-process cluster and verify it
+  bench   measure quorum write and read latency over HTTP
 `)
 }
