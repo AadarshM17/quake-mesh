@@ -1,0 +1,101 @@
+// Package cluster starts several quake-mesh nodes inside one process, each
+// with its own store and its own HTTP server on a loopback port. Nodes talk
+// to each other over real HTTP, so the same code paths run as in a
+// multi-process deployment.
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/AadarshM17/quake-mesh/internal/api"
+	"github.com/AadarshM17/quake-mesh/internal/replicate"
+	"github.com/AadarshM17/quake-mesh/internal/ring"
+	"github.com/AadarshM17/quake-mesh/internal/store"
+)
+
+// Options configure a local cluster.
+type Options struct {
+	Nodes  int // number of nodes, named n1..nN
+	VNodes int // virtual nodes per member on the ring
+	Config replicate.Config
+}
+
+// Node is one running member.
+type Node struct {
+	ID    string
+	URL   string
+	Store *store.Store
+	Coord *replicate.Coordinator
+	srv   *http.Server
+}
+
+// Local is a running in-process cluster.
+type Local struct {
+	Nodes  []*Node
+	Ring   *ring.Ring
+	Client *api.Client
+}
+
+// Start launches the cluster. Call Close when done.
+func Start(opts Options) (*Local, error) {
+	if opts.Nodes < 1 {
+		return nil, errors.New("cluster needs at least one node")
+	}
+	if opts.VNodes == 0 {
+		opts.VNodes = 128
+	}
+	if err := opts.Config.Validate(); err != nil {
+		return nil, err
+	}
+	ids := make([]string, opts.Nodes)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("n%d", i+1)
+	}
+	hc := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        256,
+			MaxIdleConnsPerHost: 64,
+			IdleConnTimeout:     30 * time.Second,
+		},
+	}
+	l := &Local{Ring: ring.New(opts.VNodes, ids...), Client: api.NewClient(hc, nil)}
+	for _, id := range ids {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			l.Close()
+			return nil, err
+		}
+		n := &Node{ID: id, URL: "http://" + ln.Addr().String(), Store: store.New()}
+		n.Coord = &replicate.Coordinator{Self: id, Ring: l.Ring, Local: n.Store, Transport: l.Client, Config: opts.Config}
+		n.srv = &http.Server{Handler: (&api.Server{Coord: n.Coord}).Handler(), ReadHeaderTimeout: 5 * time.Second}
+		l.Client.SetPeer(id, n.URL)
+		l.Nodes = append(l.Nodes, n)
+		go func() { _ = n.srv.Serve(ln) }()
+	}
+	return l, nil
+}
+
+// Node returns the member with the given id, or nil.
+func (l *Local) Node(id string) *Node {
+	for _, n := range l.Nodes {
+		if n.ID == id {
+			return n
+		}
+	}
+	return nil
+}
+
+// Close stops every server.
+func (l *Local) Close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, n := range l.Nodes {
+		_ = n.srv.Shutdown(ctx)
+	}
+}

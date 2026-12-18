@@ -1,0 +1,46 @@
+// Command quakectl runs and measures quake-mesh clusters.
+//
+//	quakectl run   [flags]   replay a USGS extract into an in-process cluster and verify it
+//	quakectl bench [flags]   measure quorum write and read latency over HTTP
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+)
+
+const defaultData = "testdata/usgs_2024-01_m2.5_first1000.geojson"
+
+func main() {
+	if err := dispatch(os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "quakectl:", err)
+		os.Exit(1)
+	}
+}
+
+func dispatch(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		usage(out)
+		return fmt.Errorf("missing subcommand")
+	}
+	switch args[0] {
+	case "run":
+		_, err := runCmd(args[1:], out)
+		return err
+	case "help", "-h", "--help":
+		usage(out)
+		return nil
+	default:
+		usage(out)
+		return fmt.Errorf("unknown subcommand %q", args[0])
+	}
+}
+
+func usage(w io.Writer) {
+	fmt.Fprint(w, `usage: quakectl <command> [flags]
+
+commands:
+  run     replay a USGS extract into an in-process cluster and verify it
+`)
+}
