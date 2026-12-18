@@ -23,6 +23,9 @@ type Options struct {
 	Nodes  int // number of nodes, named n1..nN
 	VNodes int // virtual nodes per member on the ring
 	Config replicate.Config
+	// WrapTransport, if set, wraps the peer client each node's coordinator
+	// uses, for example with a chaos.Net. It gets the node id.
+	WrapTransport func(self string, t replicate.Transport) replicate.Transport
 }
 
 // Node is one running member.
@@ -72,7 +75,11 @@ func Start(opts Options) (*Local, error) {
 			return nil, err
 		}
 		n := &Node{ID: id, URL: "http://" + ln.Addr().String(), Store: store.New()}
-		n.Coord = &replicate.Coordinator{Self: id, Ring: l.Ring, Local: n.Store, Transport: l.Client, Config: opts.Config}
+		var tr replicate.Transport = l.Client
+		if opts.WrapTransport != nil {
+			tr = opts.WrapTransport(id, tr)
+		}
+		n.Coord = &replicate.Coordinator{Self: id, Ring: l.Ring, Local: n.Store, Transport: tr, Config: opts.Config}
 		n.srv = &http.Server{Handler: (&api.Server{Coord: n.Coord}).Handler(), ReadHeaderTimeout: 5 * time.Second}
 		l.Client.SetPeer(id, n.URL)
 		l.Nodes = append(l.Nodes, n)
