@@ -26,7 +26,17 @@ type Options struct {
 	// WrapTransport, if set, wraps the peer client each node's coordinator
 	// uses, for example with a chaos.Net. It gets the node id.
 	WrapTransport func(self string, t replicate.Transport) replicate.Transport
+	// MaxHints bounds each node's hinted-handoff queue (0 means
+	// replicate.DefaultMaxHints).
+	MaxHints int
+	// HandoffInterval is how often each node retries its hints (0 means
+	// DefaultHandoffInterval; negative turns the background loop off, and
+	// callers run Coordinator.DeliverHints themselves).
+	HandoffInterval time.Duration
 }
+
+// DefaultHandoffInterval is how often nodes retry pending hints.
+const DefaultHandoffInterval = 100 * time.Millisecond
 
 // Node is one running member.
 type Node struct {
@@ -42,6 +52,7 @@ type Local struct {
 	Nodes  []*Node
 	Ring   *ring.Ring
 	Client *api.Client
+	stop   context.CancelFunc
 }
 
 // Start launches the cluster. Call Close when done.
@@ -67,7 +78,11 @@ func Start(opts Options) (*Local, error) {
 			IdleConnTimeout:     30 * time.Second,
 		},
 	}
-	l := &Local{Ring: ring.New(opts.VNodes, ids...), Client: api.NewClient(hc, nil)}
+	if opts.HandoffInterval == 0 {
+		opts.HandoffInterval = DefaultHandoffInterval
+	}
+	bg, stop := context.WithCancel(context.Background())
+	l := &Local{Ring: ring.New(opts.VNodes, ids...), Client: api.NewClient(hc, nil), stop: stop}
 	for _, id := range ids {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -79,11 +94,15 @@ func Start(opts Options) (*Local, error) {
 		if opts.WrapTransport != nil {
 			tr = opts.WrapTransport(id, tr)
 		}
-		n.Coord = &replicate.Coordinator{Self: id, Ring: l.Ring, Local: n.Store, Transport: tr, Config: opts.Config}
+		n.Coord = &replicate.Coordinator{Self: id, Ring: l.Ring, Local: n.Store, Transport: tr, Config: opts.Config,
+			Hints: replicate.NewHints(opts.MaxHints)}
 		n.srv = &http.Server{Handler: (&api.Server{Coord: n.Coord}).Handler(), ReadHeaderTimeout: 5 * time.Second}
 		l.Client.SetPeer(id, n.URL)
 		l.Nodes = append(l.Nodes, n)
 		go func() { _ = n.srv.Serve(ln) }()
+		if opts.HandoffInterval > 0 {
+			go n.Coord.RunHandoff(bg, opts.HandoffInterval)
+		}
 	}
 	return l, nil
 }
@@ -100,6 +119,9 @@ func (l *Local) Node(id string) *Node {
 
 // Close stops every server.
 func (l *Local) Close() {
+	if l.stop != nil {
+		l.stop()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	for _, n := range l.Nodes {

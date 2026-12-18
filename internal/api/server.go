@@ -34,6 +34,9 @@ type Status struct {
 	Config       replicate.Config `json:"config"`
 	Store        store.Stats      `json:"store"`
 	PrimaryTiles int              `json:"primaryTiles"` // tiles this node polls
+	// Hints counts this node's hinted-handoff queue; absent when the node
+	// keeps no hints.
+	Hints *replicate.HintStats `json:"hints,omitempty"`
 }
 
 // Handler returns the routing table.
@@ -132,13 +135,18 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 			primary++
 		}
 	}
-	writeJSON(w, http.StatusOK, Status{
+	st := Status{
 		Node:         s.Coord.Self,
 		Members:      s.Coord.Ring.Members(),
 		Config:       s.Coord.Config,
 		Store:        s.Coord.Local.Stats(),
 		PrimaryTiles: primary,
-	})
+	}
+	if s.Coord.Hints != nil {
+		hs := s.Coord.Hints.Stats()
+		st.Hints = &hs
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) fail(w http.ResponseWriter, err error) {
