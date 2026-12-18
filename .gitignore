@@ -1,0 +1,13 @@
+# build output
+/bin/
+/quakectl
+/fetchusgs
+*.test
+*.out
+
+# full downloads from USGS (only the small extract under testdata/ is committed)
+/data/
+
+# local planning file
+.jobmax_issues.json
+.DS_Store
