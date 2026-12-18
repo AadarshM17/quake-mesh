@@ -1,0 +1,86 @@
+package cluster
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/AadarshM17/quake-mesh/internal/ingest"
+	"github.com/AadarshM17/quake-mesh/internal/replicate"
+)
+
+func TestStartRejectsBadOptions(t *testing.T) {
+	if _, err := Start(Options{Nodes: 0, Config: replicate.DefaultConfig}); err == nil {
+		t.Fatal("expected error for zero nodes")
+	}
+	if _, err := Start(Options{Nodes: 3, Config: replicate.Config{N: 3, W: 5, R: 1}}); err == nil {
+		t.Fatal("expected error for W > N")
+	}
+}
+
+func TestStartServesStatus(t *testing.T) {
+	cl, err := Start(Options{Nodes: 3, Config: replicate.DefaultConfig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	if cl.Node("n2") == nil || cl.Node("n9") != nil {
+		t.Fatal("Node lookup")
+	}
+	st, err := cl.Client.Status(context.Background(), cl.Node("n2").URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Node != "n2" || len(st.Members) != 3 || st.Config.N != 3 {
+		t.Fatalf("status %+v", st)
+	}
+}
+
+func benchEvent(i int) ingest.Event {
+	m := 3.0
+	lat, lon := float64(i%170-85), float64(i%350-175)
+	return ingest.Event{ID: fmt.Sprintf("bench%d", i), Updated: int64(i), Mag: &m,
+		Lat: lat, Lon: lon, Tile: ingest.TileOf(lat, lon)}
+}
+
+// BenchmarkQuorumWrite measures one HTTP quorum write (N=3, W=2) on a local
+// five-node cluster. Events are synthetic; the replay benchmark in
+// `quakectl bench` uses the real extract.
+func BenchmarkQuorumWrite(b *testing.B) {
+	cl, err := Start(Options{Nodes: 5, Config: replicate.DefaultConfig})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer cl.Close()
+	ctx := context.Background()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := cl.Client.WriteEvent(ctx, cl.Nodes[i%5].URL, benchEvent(i)); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkQuorumRead measures one HTTP quorum read (N=3, R=2).
+func BenchmarkQuorumRead(b *testing.B) {
+	cl, err := Start(Options{Nodes: 5, Config: replicate.DefaultConfig})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer cl.Close()
+	ctx := context.Background()
+	evs := make([]ingest.Event, 26)
+	for i := range evs {
+		evs[i] = benchEvent(i)
+		if _, err := cl.Client.WriteEvent(ctx, cl.Nodes[0].URL, evs[i]); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ev := evs[i%len(evs)]
+		if _, err := cl.Client.ReadEvent(ctx, cl.Nodes[i%5].URL, ev.Tile, ev.ID); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
