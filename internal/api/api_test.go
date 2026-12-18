@@ -3,9 +3,11 @@ package api
 import (
 	"bytes"
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/AadarshM17/quake-mesh/internal/ingest"
@@ -150,5 +152,40 @@ func TestStatusAndTileEvents(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 || !strings.Contains(buf.String(), `"tile":"37_137"`) {
 		t.Fatalf("tile listing %d %s", resp.StatusCode, buf.String())
+	}
+}
+
+// Sequential requests from one client must reuse one keep-alive connection.
+func TestClientReusesConnections(t *testing.T) {
+	tc := newTestCluster(t, "n1")
+	var mu sync.Mutex
+	conns := 0
+	srv := httptest.NewUnstartedServer(tc.servers["n1"].Config.Handler)
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			mu.Lock()
+			conns++
+			mu.Unlock()
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+	c := NewClient(&http.Client{}, map[string]string{"n1": srv.URL})
+	ev := noto()
+	ev.Tile = "37_137"
+	for i := 0; i < 50; i++ {
+		// PutReplica ignores the response body, GetReplica decodes it;
+		// both must leave the connection reusable.
+		if err := c.PutReplica(context.Background(), "n1", store.Record{Event: ev, Origin: "n1"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := c.GetReplica(context.Background(), "n1", ev.ID); err != nil || !ok {
+			t.Fatalf("get replica: ok=%v err=%v", ok, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if conns != 1 {
+		t.Fatalf("opened %d connections for 100 sequential requests, want 1", conns)
 	}
 }

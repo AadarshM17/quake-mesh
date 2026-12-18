@@ -130,7 +130,13 @@ func (c *Client) do(ctx context.Context, method, u string, in, out any) (int, er
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		// Drain what the decoder left (at least the encoder's trailing
+		// newline) so the keep-alive connection goes back to the pool.
+		// Without this every request opened a new TCP connection.
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}()
 	if resp.StatusCode/100 == 2 {
 		if out != nil {
 			if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
