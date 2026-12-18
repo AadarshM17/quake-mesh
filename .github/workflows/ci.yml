@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "not gofmt-ed:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: build
+        run: go build ./...
+
+      - name: test (race detector)
+        run: go test -race -count=1 ./...
+
+      - name: fuzz the GeoJSON parser (20s)
+        run: go test ./internal/ingest -run '^$' -fuzz FuzzParseFeature -fuzztime 20s
+
+      - name: end-to-end replay of the committed USGS extract
+        run: go run ./cmd/quakectl run
+
+      - name: benchmark (one round)
+        run: go run ./cmd/quakectl bench -rounds 1
