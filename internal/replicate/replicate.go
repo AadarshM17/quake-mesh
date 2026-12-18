@@ -1,0 +1,187 @@
+// Package replicate coordinates quorum writes and reads across the replicas
+// that the ring assigns to a tile. Any node can coordinate: it sends the
+// request to the N owners of the tile and answers once W writes (or R reads)
+// have succeeded. With W+R > N a read overlaps every acknowledged write in at
+// least one replica, so it returns that write or a newer one.
+package replicate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/AadarshM17/quake-mesh/internal/ingest"
+	"github.com/AadarshM17/quake-mesh/internal/ring"
+	"github.com/AadarshM17/quake-mesh/internal/store"
+)
+
+// Transport moves records to and from other nodes' local stores.
+type Transport interface {
+	PutReplica(ctx context.Context, node string, r store.Record) error
+	GetReplica(ctx context.Context, node, id string) (r store.Record, found bool, err error)
+}
+
+// Config holds the replication factor and quorums.
+type Config struct {
+	N       int           // replicas per tile
+	W       int           // acknowledgements needed for a write
+	R       int           // replies needed for a read
+	Timeout time.Duration // per-replica request timeout
+}
+
+// DefaultConfig is N=3, W=2, R=2.
+var DefaultConfig = Config{N: 3, W: 2, R: 2, Timeout: 2 * time.Second}
+
+// Validate checks that the quorums fit the replication factor.
+func (c Config) Validate() error {
+	if c.N < 1 || c.W < 1 || c.R < 1 || c.W > c.N || c.R > c.N {
+		return fmt.Errorf("invalid quorum config N=%d W=%d R=%d", c.N, c.W, c.R)
+	}
+	return nil
+}
+
+// ErrQuorum means too few replicas answered.
+var ErrQuorum = errors.New("quorum not reached")
+
+// Coordinator runs quorum operations on behalf of one node.
+type Coordinator struct {
+	Self      string
+	Ring      *ring.Ring
+	Local     *store.Store
+	Transport Transport
+	Config    Config
+}
+
+// WriteResult reports how a write went.
+type WriteResult struct {
+	Replicas []string `json:"replicas"`
+	Acks     int      `json:"acks"`
+}
+
+// ReadResult reports how a read went.
+type ReadResult struct {
+	Record   store.Record `json:"record"`
+	Found    bool         `json:"found"`
+	Replicas []string     `json:"replicas"`
+	Replies  int          `json:"replies"`
+}
+
+type reply struct {
+	node  string
+	rec   store.Record
+	found bool
+	err   error
+}
+
+func (c *Coordinator) owners(t ingest.Tile, need int) ([]string, error) {
+	if err := c.Config.Validate(); err != nil {
+		return nil, err
+	}
+	owners := c.Ring.Owners(string(t), c.Config.N)
+	if len(owners) < need {
+		return owners, fmt.Errorf("%w: %d replicas on ring, need %d", ErrQuorum, len(owners), need)
+	}
+	return owners, nil
+}
+
+func (c *Coordinator) put(ctx context.Context, node string, r store.Record) error {
+	if node == c.Self {
+		c.Local.Put(r)
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.Config.Timeout)
+	defer cancel()
+	return c.Transport.PutReplica(ctx, node, r)
+}
+
+func (c *Coordinator) get(ctx context.Context, node, id string) (store.Record, bool, error) {
+	if node == c.Self {
+		r, ok := c.Local.Get(id)
+		return r, ok, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.Config.Timeout)
+	defer cancel()
+	return c.Transport.GetReplica(ctx, node, id)
+}
+
+// Write sends r to every owner of its tile and returns once W have stored
+// it. Writes to the remaining owners carry on in the background and are not
+// cancelled when ctx is.
+func (c *Coordinator) Write(ctx context.Context, r store.Record) (WriteResult, error) {
+	owners, err := c.owners(r.Event.Tile, c.Config.W)
+	res := WriteResult{Replicas: owners}
+	if err != nil {
+		return res, err
+	}
+	bg := context.WithoutCancel(ctx)
+	ch := make(chan reply, len(owners)) // buffered: late replies never block
+	for _, n := range owners {
+		go func(n string) { ch <- reply{node: n, err: c.put(bg, n, r)} }(n)
+	}
+	var errs []error
+	for range owners {
+		var rp reply
+		select {
+		case rp = <-ch:
+		case <-ctx.Done():
+			return res, ctx.Err()
+		}
+		if rp.err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", rp.node, rp.err))
+			if len(errs) > len(owners)-c.Config.W {
+				return res, fmt.Errorf("%w: write %s acked by %d of %d: %w",
+					ErrQuorum, r.Event.ID, res.Acks, c.Config.W, errors.Join(errs...))
+			}
+			continue
+		}
+		res.Acks++
+		if res.Acks >= c.Config.W {
+			return res, nil
+		}
+	}
+	return res, fmt.Errorf("%w: write %s", ErrQuorum, r.Event.ID)
+}
+
+// Read asks every owner of tile for id and returns the newest record among
+// the first R replies.
+func (c *Coordinator) Read(ctx context.Context, tile ingest.Tile, id string) (ReadResult, error) {
+	owners, err := c.owners(tile, c.Config.R)
+	res := ReadResult{Replicas: owners}
+	if err != nil {
+		return res, err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch := make(chan reply, len(owners))
+	for _, n := range owners {
+		go func(n string) {
+			r, ok, err := c.get(ctx, n, id)
+			ch <- reply{node: n, rec: r, found: ok, err: err}
+		}(n)
+	}
+	var errs []error
+	for range owners {
+		var rp reply
+		select {
+		case rp = <-ch:
+		case <-ctx.Done():
+			return res, ctx.Err()
+		}
+		if rp.err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", rp.node, rp.err))
+			if len(errs) > len(owners)-c.Config.R {
+				return res, fmt.Errorf("%w: read %s: %w", ErrQuorum, id, errors.Join(errs...))
+			}
+			continue
+		}
+		res.Replies++
+		if rp.found && (!res.Found || store.Newer(rp.rec, res.Record)) {
+			res.Record, res.Found = rp.rec, true
+		}
+		if res.Replies >= c.Config.R {
+			return res, nil
+		}
+	}
+	return res, fmt.Errorf("%w: read %s", ErrQuorum, id)
+}
