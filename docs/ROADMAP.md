@@ -8,7 +8,7 @@ in-process cluster, `quakectl run` and `quakectl bench`, and CI.
 Everything else lands one pull request per item, in this order. Each item
 comes with its own tests.
 
-1. Seeded fault-injecting transport (`internal/chaos`).
+1. Seeded fault-injecting transport (`internal/chaos`). Done.
 2. Hinted handoff for unreachable replicas.
 3. Read repair on quorum reads.
 4. Merkle-tree anti-entropy between replicas.

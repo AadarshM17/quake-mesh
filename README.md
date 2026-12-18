@@ -5,9 +5,10 @@ the standard library. Nodes split the world into 1-degree tiles with a
 consistent-hash ring, copy every write to N replicas over a JSON/HTTP API, and
 answer reads with a read quorum.
 
-This is the foundation of the project. Gossip membership, anti-entropy, hinted
-handoff and the chaos harness described in [docs/DESIGN.md](docs/DESIGN.md)
-are not built yet; [docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
+This is the foundation of the project plus a seeded fault injector. Gossip
+membership, anti-entropy, hinted handoff and the `quakectl chaos` scenarios
+described in [docs/DESIGN.md](docs/DESIGN.md) are not built yet;
+[docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
 
 ![Real output of quakectl run and quakectl bench](docs/quakectl-run.png)
 
@@ -75,6 +76,7 @@ flowchart LR
 | `internal/api` | Node HTTP routes and the client nodes use to call each other |
 | `internal/cluster` | Start N nodes in one process, each on its own loopback port |
 | `internal/replay` | Feed events in origin-time order through each tile's primary |
+| `internal/chaos` | Seeded fault-injecting `Transport`: drop, delay, reorder, partition, crash and restart |
 | `internal/stats` | Nearest-rank percentiles for the measurements |
 | `cmd/quakectl` | `run` (replay and verify) and `bench` (latency) |
 
@@ -131,6 +133,31 @@ so every replica write opened a new TCP connection and the read benchmark ran
 out of local ports. After the fix, `quakectl bench` write p50 went from 1.76 ms
 to 1.03 ms on the same machine. `TestClientReusesConnections` guards it.
 
+### Fault injection
+
+`internal/chaos` wraps the peer transport. `chaos.New(inner, opts).Transport(node)`
+is a `replicate.Transport`, so coordinators use it without changes, and
+`cluster.Options.WrapTransport` installs it in the HTTP cluster. Per-message
+faults (drop, delay up to `MaxDelay`, reorder) are chosen by hashing the seed
+with the message's sender, receiver, operation, record version and send
+count, so they do not depend on goroutine scheduling. `RandomSchedule(seed,
+nodes, k)` produces partition, heal, crash and restart steps.
+
+`go test -race -count=1 -v ./internal/chaos` on the same machine:
+
+- Same seed, same faults: a 400-operation workload (drop 10%, delay 20%,
+  reorder 10%, a schedule step every 40 operations) logged 968 messages with
+  seed 7: 370 delivered, 100 delayed, 53 dropped, 53 reordered, 173 refused by
+  a partition and 219 to or from a crashed node. A second run with seed 7 gave
+  the identical log and the same success or failure for every operation;
+  seed 8 gave a different log.
+- Partition `{n1,n2} | {n3,n4,n5}` on the 5-node HTTP cluster, writing the
+  1,000-event extract with N=3, W=2: through n1 on the minority side 279
+  writes were acknowledged and 721 failed; through n3 on the majority side 721
+  were acknowledged and 279 failed. Every write succeeded exactly when at
+  least two of its tile's owners were on the coordinator's side. An isolated
+  n1 acknowledged none of 100 writes, and all 1,000 succeeded after the heal.
+
 ## How to run
 
 Needs Go 1.22 or newer. No other dependencies.
@@ -151,6 +178,10 @@ CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
 
 ## Limitations
 
+- The chaos transport refuses partitioned or crashed messages at send time;
+  a message already delayed when a partition starts is still delivered. A
+  crash only cuts a node off: its store keeps its data, and a crashed node
+  can still store its own copy if a client writes through it.
 - No failure handling beyond quorums yet: a replica that misses a write stays
   stale until something rewrites it. Hinted handoff, read repair and Merkle
   anti-entropy are planned.
