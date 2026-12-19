@@ -6,6 +6,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Release v1.0.0 with binaries ([#46]).
+
 ## [1.0.0] - 2026-12-19
 
 The first release: a leaderless store for USGS earthquake events with quorum
@@ -89,3 +93,4 @@ request per roadmap item.
 [#43]: https://github.com/AadarshM17/quake-mesh/pull/43
 [#44]: https://github.com/AadarshM17/quake-mesh/pull/44
 [#45]: https://github.com/AadarshM17/quake-mesh/pull/45
+[#46]: https://github.com/AadarshM17/quake-mesh/pull/46
