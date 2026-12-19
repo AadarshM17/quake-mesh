@@ -55,6 +55,33 @@ jobs:
       - name: benchmark (one round)
         run: go run ./cmd/quakectl bench -rounds 1
 
+  full-month:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: fetch the full January 2024 month from USGS (network)
+        run: go run ./cmd/fetchusgs -limit 0 -out data/usgs_2024-01_m2.5.geojson
+
+      - name: full-month tests (replay, duplicates, seed 7 chaos)
+        run: go test -count=1 -run FullMonth -v ./cmd/quakectl
+
+      - name: replay the month, with and without derived older versions
+        run: |
+          go run ./cmd/quakectl run -data data/usgs_2024-01_m2.5.geojson
+          go run ./cmd/quakectl run -data data/usgs_2024-01_m2.5.geojson -derived
+
+      - name: chaos on the month, seed 7
+        run: go run ./cmd/quakectl chaos -data data/usgs_2024-01_m2.5.geojson --seed 7 --partition 2/3
+
+      - name: benchmark on the month (one round)
+        run: go run ./cmd/quakectl bench -data data/usgs_2024-01_m2.5.geojson -rounds 1
+
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 15
