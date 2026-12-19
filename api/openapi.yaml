@@ -1,0 +1,711 @@
+openapi: 3.0.3
+info:
+  title: quake-mesh node API
+  version: 0.1.0
+  description: |
+    The JSON-over-HTTP interface of one quake-mesh node.
+
+    Client routes (/events, /query) coordinate a quorum operation across the
+    replicas of a tile and may be sent to any node. /replica routes touch only
+    the receiving node's local store; coordinators call them on each other.
+    /merkle routes serve the anti-entropy trees co-replicas compare, and
+    /gossip routes carry SWIM-style membership probes.
+
+    Every error body is {"error": "<message>"}. A method a path does not
+    support gets 405 and an unknown path 404 from the router itself; those
+    are not listed per operation.
+
+    internal/api/contract_test.go checks this file against the routing table
+    in internal/api/server.go: every registered route must appear here, every
+    operation here must be registered, and every status code the handlers
+    return in the test must be listed under its operation.
+servers:
+  - url: http://127.0.0.1:7001
+    description: a local node
+tags:
+  - name: client
+    description: Quorum operations any node coordinates.
+  - name: replica
+    description: Local-store operations coordinators call on each other.
+  - name: anti-entropy
+    description: Merkle trees over the tiles two co-replicas share.
+  - name: gossip
+    description: SWIM-style membership probes.
+  - name: ops
+    description: Status and metrics.
+
+paths:
+  /events/{id}:
+    parameters:
+      - $ref: '#/components/parameters/EventID'
+    put:
+      tags: [client]
+      operationId: putEvent
+      summary: Write an event to its tile's replicas and wait for W acks.
+      description: |
+        The node computes the event's tile from lat and lon (a tile sent by
+        the client is replaced) and normalises the ids list. The body's id may
+        be left out; if present it must match the path.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Event'
+      responses:
+        '200':
+          description: At least W replicas acknowledged the write.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WriteResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/QuorumNotReached'
+    get:
+      tags: [client]
+      operationId: getEvent
+      summary: Read an event from R of its tile's replicas.
+      parameters:
+        - name: tile
+          in: query
+          required: true
+          description: The event's tile, "lat_lon" of its 1-degree cell, e.g. 37_137.
+          schema:
+            type: string
+            example: 37_137
+        - $ref: '#/components/parameters/ReadQuorum'
+      responses:
+        '200':
+          description: The newest copy among the replies.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: A quorum answered and none of the replicas holds the event.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadResult'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/QuorumNotReached'
+
+  /query:
+    get:
+      tags: [client]
+      operationId: query
+      summary: Events in a bounding box, optionally above a magnitude.
+      description: |
+        Asks every owner of the box's tiles once, needs R answering owners
+        per tile, merges the replies and only then filters by box and
+        magnitude, so a stale replica cannot leak an old revision. A box
+        with minLon > maxLon crosses the antimeridian.
+      parameters:
+        - $ref: '#/components/parameters/BBox'
+        - name: minmag
+          in: query
+          required: false
+          description: Keep events with magnitude >= minmag; events without a magnitude are dropped when set.
+          schema:
+            type: number
+        - $ref: '#/components/parameters/ReadQuorum'
+      responses:
+        '200':
+          description: Matching events, latest origin time first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/QuorumNotReached'
+
+  /replica/events/{id}:
+    parameters:
+      - $ref: '#/components/parameters/EventID'
+    put:
+      tags: [replica]
+      operationId: putReplica
+      summary: Store a record in this node's local store if it is newer.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Record'
+      responses:
+        '200':
+          description: Whether the record replaced what the node held.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [applied]
+                properties:
+                  applied:
+                    type: boolean
+        '400':
+          $ref: '#/components/responses/BadRequest'
+    get:
+      tags: [replica]
+      operationId: getReplica
+      summary: This node's local copy of an event (also found by any of its ids).
+      responses:
+        '200':
+          description: The local record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Record'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /replica/query:
+    get:
+      tags: [replica]
+      operationId: queryReplica
+      summary: Every local record in the tiles a box covers, unfiltered.
+      parameters:
+        - $ref: '#/components/parameters/BBox'
+      responses:
+        '200':
+          description: The node's records in those tiles.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node, records]
+                properties:
+                  node:
+                    type: string
+                  records:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Record'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /tiles/{tile}/events:
+    get:
+      tags: [replica]
+      operationId: tileEvents
+      summary: The records this node holds locally for one tile.
+      parameters:
+        - name: tile
+          in: path
+          required: true
+          schema:
+            type: string
+            example: 37_137
+      responses:
+        '200':
+          description: The tile's local records, sorted by event id.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tile, node, events]
+                properties:
+                  tile:
+                    type: string
+                  node:
+                    type: string
+                  events:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Record'
+
+  /cluster/status:
+    get:
+      tags: [ops]
+      operationId: status
+      summary: This node's view of the cluster and its counters.
+      responses:
+        '200':
+          description: Node status. Optional sections are absent when the feature is off.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Status'
+
+  /metrics:
+    get:
+      tags: [ops]
+      operationId: metrics
+      summary: Counters in the Prometheus text format.
+      description: |
+        quakemesh_http_requests_total by route pattern and status code,
+        quakemesh_quorum_failures_total by operation (read, write, query),
+        and the hint and read-repair counters when those are on.
+      responses:
+        '200':
+          description: Prometheus text exposition format 0.0.4.
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /merkle/{peer}:
+    get:
+      tags: [anti-entropy]
+      operationId: merkleRoot
+      summary: Root of this node's tree over the tiles it shares with peer.
+      parameters:
+        - $ref: '#/components/parameters/Peer'
+      responses:
+        '200':
+          description: The tree's root hash, height and leaf count.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node, peer, root, height, leaves]
+                properties:
+                  node:
+                    type: string
+                  peer:
+                    type: string
+                  root:
+                    type: integer
+                    format: uint64
+                  height:
+                    type: integer
+                  leaves:
+                    type: integer
+        '404':
+          description: Anti-entropy is off on this node, or peer is not a ring member.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /merkle/{peer}/children:
+    get:
+      tags: [anti-entropy]
+      operationId: merkleChildren
+      summary: Child hashes of tree nodes at one level.
+      parameters:
+        - $ref: '#/components/parameters/Peer'
+        - name: level
+          in: query
+          required: true
+          description: Level of the parent nodes, 1 (just above the leaves) to the tree height.
+          schema:
+            type: integer
+        - $ref: '#/components/parameters/Indexes'
+      responses:
+        '200':
+          description: One list of child hashes per index, in request order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [level, children]
+                properties:
+                  level:
+                    type: integer
+                    description: Level of the children (the request's level - 1).
+                  children:
+                    type: array
+                    items:
+                      type: array
+                      items:
+                        type: integer
+                        format: uint64
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: Anti-entropy is off on this node, or peer is not a ring member.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /merkle/{peer}/leaves:
+    get:
+      tags: [anti-entropy]
+      operationId: merkleLeaves
+      summary: Record digests of the tiles at the given leaf indexes.
+      parameters:
+        - $ref: '#/components/parameters/Peer'
+        - $ref: '#/components/parameters/Indexes'
+      responses:
+        '200':
+          description: One digest list per leaf, in request order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [leaves]
+                properties:
+                  leaves:
+                    type: array
+                    items:
+                      type: object
+                      required: [tile, digests]
+                      properties:
+                        tile:
+                          type: string
+                        digests:
+                          type: array
+                          items:
+                            $ref: '#/components/schemas/Digest'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: Anti-entropy is off on this node, or peer is not a ring member.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /gossip/ping:
+    post:
+      tags: [gossip]
+      operationId: gossipPing
+      summary: A direct membership probe; the ack carries this node's view.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GossipMessage'
+      responses:
+        '200':
+          description: The ack.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GossipMessage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: Gossip is off on this node.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /gossip/ping-req:
+    post:
+      tags: [gossip]
+      operationId: gossipPingReq
+      summary: Ask this node to ping target for the sender (an indirect probe).
+      parameters:
+        - name: target
+          in: query
+          required: true
+          description: Node id to probe.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GossipMessage'
+      responses:
+        '200':
+          description: The target's ack, relayed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GossipMessage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: Gossip is off on this node.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The target did not ack, so the sender can tell a silent target from a silent helper.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+components:
+  parameters:
+    EventID:
+      name: id
+      in: path
+      required: true
+      description: A USGS event id, e.g. us6000m0xl.
+      schema:
+        type: string
+    ReadQuorum:
+      name: r
+      in: query
+      required: false
+      description: Read quorum for this request, 1 to N; the node's R when absent.
+      schema:
+        type: integer
+        minimum: 1
+    BBox:
+      name: bbox
+      in: query
+      required: true
+      description: minLon,minLat,maxLon,maxLat in degrees; minLon > maxLon crosses the antimeridian.
+      schema:
+        type: string
+        example: 137,37,137.5,37.5
+    Peer:
+      name: peer
+      in: path
+      required: true
+      description: The co-replica asking; the tree covers the tiles both nodes own.
+      schema:
+        type: string
+    Indexes:
+      name: i
+      in: query
+      required: true
+      description: Comma-separated node indexes, at most 256.
+      schema:
+        type: string
+        example: 0,3,7
+
+  responses:
+    BadRequest:
+      description: A missing or malformed parameter or body.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Not found.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    QuorumNotReached:
+      description: Too few replicas answered to meet the write or read quorum.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InternalError:
+      description: Any other failure of the operation.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+    Event:
+      type: object
+      properties:
+        id:
+          type: string
+          description: Preferred USGS id.
+        ids:
+          type: array
+          description: Every network id USGS lists for the event, sorted.
+          items:
+            type: string
+        time:
+          type: integer
+          format: int64
+          description: Origin time, ms since the epoch.
+        updated:
+          type: integer
+          format: int64
+          description: Last revision time, ms since the epoch; the last-writer-wins clock.
+        mag:
+          type: number
+          nullable: true
+        magType:
+          type: string
+        place:
+          type: string
+        status:
+          type: string
+        type:
+          type: string
+        net:
+          type: string
+        lon:
+          type: number
+          minimum: -180
+          maximum: 180
+        lat:
+          type: number
+          minimum: -90
+          maximum: 90
+        depthKm:
+          type: number
+        tile:
+          type: string
+          description: Set by the server from lat and lon.
+    Record:
+      type: object
+      required: [event, origin]
+      properties:
+        event:
+          $ref: '#/components/schemas/Event'
+        origin:
+          type: string
+          description: Node that coordinated the write.
+    WriteResult:
+      type: object
+      required: [replicas, acks]
+      properties:
+        replicas:
+          type: array
+          items:
+            type: string
+        acks:
+          type: integer
+    ReadResult:
+      type: object
+      required: [record, found, replicas, replies]
+      properties:
+        record:
+          $ref: '#/components/schemas/Record'
+        found:
+          type: boolean
+        replicas:
+          type: array
+          items:
+            type: string
+        replies:
+          type: integer
+    QueryResponse:
+      type: object
+      required: [bbox, minmag, count, events, tiles, nodes, replies]
+      properties:
+        bbox:
+          type: string
+        minmag:
+          type: number
+          nullable: true
+        count:
+          type: integer
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/Event'
+        tiles:
+          type: integer
+          description: Tiles the box covers.
+        nodes:
+          type: array
+          description: Owners asked, sorted.
+          items:
+            type: string
+        replies:
+          type: integer
+    Digest:
+      type: object
+      required: [id, updated, origin]
+      properties:
+        id:
+          type: string
+        updated:
+          type: integer
+          format: int64
+        origin:
+          type: string
+    GossipMember:
+      type: object
+      required: [id, state, incarnation]
+      properties:
+        id:
+          type: string
+        state:
+          type: string
+          enum: [alive, suspect, dead]
+        incarnation:
+          type: integer
+    GossipMessage:
+      type: object
+      properties:
+        from:
+          type: string
+        members:
+          type: array
+          items:
+            $ref: '#/components/schemas/GossipMember'
+    Status:
+      type: object
+      required: [node, members, config, store, primaryTiles]
+      properties:
+        node:
+          type: string
+        members:
+          type: array
+          items:
+            type: string
+        config:
+          type: object
+          description: Replication settings; Timeout is in nanoseconds.
+          properties:
+            N:
+              type: integer
+            W:
+              type: integer
+            R:
+              type: integer
+            Timeout:
+              type: integer
+        store:
+          type: object
+          properties:
+            events:
+              type: integer
+            tiles:
+              type: integer
+            aliases:
+              type: integer
+        primaryTiles:
+          type: integer
+          description: Tiles this node is primary for, and polls.
+        hints:
+          type: object
+          description: Hinted-handoff queue; absent when the node keeps no hints.
+          additionalProperties: true
+        readRepair:
+          type: object
+          description: Read-repair counts; absent when read repair is off.
+          additionalProperties: true
+        antiEntropy:
+          type: object
+          description: Merkle-tree sync counts; absent without anti-entropy.
+          additionalProperties: true
+        membership:
+          type: array
+          description: Gossip view; absent when gossip is off.
+          items:
+            $ref: '#/components/schemas/GossipMember'
+        gossip:
+          type: object
+          additionalProperties: true
+        rebalance:
+          type: object
+          description: Ring-change totals; absent without a rebalancer.
+          additionalProperties: true
