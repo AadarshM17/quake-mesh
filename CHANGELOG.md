@@ -12,7 +12,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- `internal/scenario` (behind `quakectl chaos`) is split up: config defaults and checks in `config.go`, one method per phase (choices, healthy writes, split writes, heal, converge) in `scenario.go`, and the measurements in `measure.go`. Every seed gives the same results and timeline as before.
+- `internal/scenario` (behind `quakectl chaos`) is split up: config defaults and checks in `config.go`, one method per phase (choices, healthy writes, split writes, heal, converge) in `scenario.go`, and the measurements in `measure.go`. Every seed gives the same results and timeline as before. ([#51])
 
 ### Fixed
 
@@ -104,3 +104,4 @@ request per roadmap item.
 [#45]: https://github.com/AadarshM17/quake-mesh/pull/45
 [#46]: https://github.com/AadarshM17/quake-mesh/pull/46
 [#50]: https://github.com/AadarshM17/quake-mesh/pull/50
+[#51]: https://github.com/AadarshM17/quake-mesh/pull/51
