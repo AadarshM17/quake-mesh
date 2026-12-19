@@ -132,17 +132,20 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 }
 
 type sim struct {
-	cfg   Config
-	cl    *cluster.Local
-	net   *chaos.Net
-	rng   *rand.Rand
-	ids   []string
-	peers map[string][]string // seeded anti-entropy rotation per node
-	next  map[string]int
-	start time.Time
-	res   Result
-	acked []ingest.Event
-	fail  []ingest.Event
+	cfg Config
+	cl  *cluster.Local
+	net *chaos.Net
+	rng *rand.Rand
+	ids []string
+	// groups are the partition groups drawn for Config.Split, nil
+	// without a partition.
+	groups [][]string
+	peers  map[string][]string // seeded anti-entropy rotation per node
+	next   map[string]int
+	start  time.Time
+	res    Result
+	acked  []ingest.Event
+	fail   []ingest.Event
 	// tallies while converging
 	pulled, pushed int
 }
@@ -178,60 +181,73 @@ func (s *sim) logf(format string, args ...any) {
 }
 
 func (s *sim) run(ctx context.Context) (Result, error) {
-	cfg := s.cfg
 	s.start = time.Now()
+	crashAt := s.drawChoices()
+	s.writeHealthy(ctx)
+	s.writeSplit(ctx, crashAt)
+	if len(s.cfg.ReadQuorums) > 0 {
+		s.probeReads(ctx, s.groups)
+	}
+	s.heal()
+	s.converge(ctx)
+	s.verify(ctx)
+	s.logf("verify: %d acknowledged writes, %d lost, %d under-replicated; %d of %d failed writes landed anyway",
+		s.res.Acked, s.res.Lost, s.res.UnderReplicated, s.res.FailedLanded, s.res.Failed)
+	if !s.res.Converged {
+		return s.res, fmt.Errorf("seed %d: not converged after %d rounds", s.cfg.Seed, s.res.Rounds)
+	}
+	return s.res, nil
+}
 
-	// Seeded choices, all drawn before any traffic.
-	var groups [][]string
-	if len(cfg.Split) > 0 {
+// drawChoices makes the seeded choices, all before any traffic: the
+// partition groups, then the node to crash. It returns the index of the
+// write before which that node crashes, or -1 without a crash.
+func (s *sim) drawChoices() (crashAt int) {
+	if len(s.cfg.Split) > 0 {
 		perm := s.rng.Perm(len(s.ids))
 		at := 0
-		for _, k := range cfg.Split {
+		for _, k := range s.cfg.Split {
 			g := make([]string, 0, k)
 			for _, p := range perm[at : at+k] {
 				g = append(g, s.ids[p])
 			}
 			sort.Strings(g)
-			groups = append(groups, g)
+			s.groups = append(s.groups, g)
 			s.res.Groups = append(s.res.Groups, Side{Nodes: g})
 			at += k
 		}
 	}
-	crashAt := -1
-	if cfg.Crash {
-		s.res.Crashed = s.ids[s.rng.Intn(len(s.ids))]
-		crashAt = cfg.Healthy + (len(cfg.Events)-cfg.Healthy)/2
+	if !s.cfg.Crash {
+		return -1
 	}
+	s.res.Crashed = s.ids[s.rng.Intn(len(s.ids))]
+	return s.cfg.Healthy + (len(s.cfg.Events)-s.cfg.Healthy)/2
+}
 
-	// 1. Healthy writes.
-	for i, ev := range cfg.Events[:cfg.Healthy] {
+// writeHealthy is phase 1: the first Healthy events through a seeded
+// coordinator, with a round every RoundEvery writes.
+func (s *sim) writeHealthy(ctx context.Context) {
+	for i, ev := range s.cfg.Events[:s.cfg.Healthy] {
 		s.write(ctx, s.ids[s.rng.Intn(len(s.ids))], ev)
-		if (i+1)%cfg.RoundEvery == 0 {
-			s.round(ctx)
-		}
+		s.maybeRound(ctx, i)
 	}
-	s.logf("healthy: %d writes, %d acknowledged", cfg.Healthy, s.res.Acked)
+	s.logf("healthy: %d writes, %d acknowledged", s.cfg.Healthy, s.res.Acked)
+}
 
-	// 2. Split, with writes on every side in turn.
-	if len(groups) > 0 {
-		s.net.Partition(groups...)
-		s.logf("split %s", fmtGroups(groups))
+// writeSplit is phase 2: it partitions the cluster (if Split is set) and
+// writes the remaining events through a live node of each side in turn,
+// crashing the chosen node before write crashAt.
+func (s *sim) writeSplit(ctx context.Context, crashAt int) {
+	if len(s.groups) > 0 {
+		s.net.Partition(s.groups...)
+		s.logf("split %s", fmtGroups(s.groups))
 	}
-	for i, ev := range cfg.Events[cfg.Healthy:] {
-		idx := cfg.Healthy + i
-		if idx == crashAt {
+	for i, ev := range s.cfg.Events[s.cfg.Healthy:] {
+		if s.cfg.Healthy+i == crashAt {
 			s.net.Crash(s.res.Crashed)
 			s.logf("crash %s", s.res.Crashed)
 		}
-		side, live := -1, s.live(s.ids)
-		if len(groups) > 0 {
-			side = i % len(groups)
-			live = s.live(groups[side])
-			if len(live) == 0 { // the crashed node was this side's only member
-				side = (side + 1) % len(groups)
-				live = s.live(groups[side])
-			}
-		}
+		side, live := s.writeSide(i)
 		ok := s.write(ctx, live[s.rng.Intn(len(live))], ev)
 		if side >= 0 {
 			if ok {
@@ -240,22 +256,46 @@ func (s *sim) run(ctx context.Context) (Result, error) {
 				s.res.Groups[side].Failed++
 			}
 		}
-		if (i+1)%cfg.RoundEvery == 0 {
-			s.round(ctx)
-		}
+		s.maybeRound(ctx, i)
 	}
 	for _, g := range s.res.Groups {
 		s.logf("divergent writes on %s: %d acknowledged, %d failed", fmtGroups([][]string{g.Nodes}), g.Acked, g.Failed)
 	}
-	if len(groups) == 0 {
+	if len(s.groups) == 0 {
 		s.logf("writes: %d acknowledged, %d failed", s.res.Acked, s.res.Failed)
 	}
+}
 
-	if len(cfg.ReadQuorums) > 0 {
-		s.probeReads(ctx, groups)
+// writeSide picks the side that takes split write i and its live nodes:
+// the groups take turns, and a side whose only node crashed passes its turn
+// to the next. Without a partition the side is -1 and every live node
+// coordinates.
+func (s *sim) writeSide(i int) (side int, live []string) {
+	if len(s.groups) == 0 {
+		return -1, s.live(s.ids)
 	}
+	side = i % len(s.groups)
+	live = s.live(s.groups[side])
+	if len(live) == 0 {
+		side = (side + 1) % len(s.groups)
+		live = s.live(s.groups[side])
+	}
+	return side, live
+}
 
-	// 3. Heal.
+// maybeRound runs a protocol round after every RoundEvery-th write of a
+// phase (i counts from 0).
+func (s *sim) maybeRound(ctx context.Context, i int) {
+	if (i+1)%s.cfg.RoundEvery == 0 {
+		s.round(ctx)
+	}
+}
+
+// heal is phase 3: once every write's puts have finished, the partition
+// ends and the crashed node restarts as an empty in-memory process would
+// (no records, no hints, a blank gossip view). It then measures how far
+// the replicas diverged.
+func (s *sim) heal() {
 	s.cl.Gate.Wait()
 	s.net.Heal()
 	if c := s.res.Crashed; c != "" {
@@ -269,20 +309,24 @@ func (s *sim) run(ctx context.Context) (Result, error) {
 	}
 	s.res.DivergentEvents = s.divergent()
 	s.res.DivergentPairs, s.res.Pairs = s.rootMismatches()
-	heal := "heal"
+	msg := "heal"
 	if s.res.Crashed != "" {
-		heal += fmt.Sprintf(", restart %s with an empty store", s.res.Crashed)
+		msg += fmt.Sprintf(", restart %s with an empty store", s.res.Crashed)
 	}
 	s.logf("%s: %d of %d written events differ across their owners; roots differ on %d of %d pairs",
-		heal, s.res.DivergentEvents, s.res.Writes, s.res.DivergentPairs, s.res.Pairs)
+		msg, s.res.DivergentEvents, s.res.Writes, s.res.DivergentPairs, s.res.Pairs)
+}
 
-	// 4. Converge.
+// converge is phase 4: rounds run until every pair's roots match and every
+// node sees every node alive, or MaxRounds pass. The anti-entropy and hint
+// totals are taken at the round the roots first match.
+func (s *sim) converge(ctx context.Context) {
 	hintsBefore := s.hintsDelivered()
 	s.pulled, s.pushed = 0, 0
 	alive := s.allAlive()
 	mismatched := s.res.DivergentPairs
 	var spent time.Duration
-	for r := 1; (mismatched > 0 || !alive) && r <= cfg.MaxRounds; r++ {
+	for r := 1; (mismatched > 0 || !alive) && r <= s.cfg.MaxRounds; r++ {
 		t0 := time.Now()
 		s.round(ctx)
 		spent += time.Since(t0)
@@ -305,21 +349,12 @@ func (s *sim) run(ctx context.Context) (Result, error) {
 	if s.res.Converged {
 		s.logf("roots match on all %d pairs after %d rounds, %.3fs", s.res.Pairs, s.res.Rounds, s.res.Converge.Seconds())
 	} else {
-		s.res.Rounds, s.res.Converge = cfg.MaxRounds, spent
-		s.logf("roots still differ on %d pairs after %d rounds", mismatched, cfg.MaxRounds)
+		s.res.Rounds, s.res.Converge = s.cfg.MaxRounds, spent
+		s.logf("roots still differ on %d pairs after %d rounds", mismatched, s.cfg.MaxRounds)
 	}
 	if !alive {
 		s.res.MembershipRounds = -1
 	}
-
-	// 5. Verify the acknowledged writes.
-	s.verify(ctx)
-	s.logf("verify: %d acknowledged writes, %d lost, %d under-replicated; %d of %d failed writes landed anyway",
-		s.res.Acked, s.res.Lost, s.res.UnderReplicated, s.res.FailedLanded, s.res.Failed)
-	if !s.res.Converged {
-		return s.res, fmt.Errorf("seed %d: not converged after %d rounds", cfg.Seed, s.res.Rounds)
-	}
-	return s.res, nil
 }
 
 func (s *sim) write(ctx context.Context, coord string, ev ingest.Event) bool {
