@@ -45,6 +45,10 @@ type Options struct {
 	// WrapGossip, if set, wraps the client each node's gossip uses, for
 	// example with chaos.Net.Gossip. It gets the node id.
 	WrapGossip func(self string, t gossip.Transport) gossip.Transport
+	// WrapAntiEntropy, if set, wraps the client each node's anti-entropy
+	// uses (Node.AEPeer), for example with chaos.Net.AntiEntropy. It gets
+	// the node id.
+	WrapAntiEntropy func(self string, p antientropy.Peer) antientropy.Peer
 }
 
 // DefaultHandoffInterval is how often nodes retry pending hints.
@@ -59,6 +63,9 @@ type Node struct {
 	// AE serves this node's Merkle trees and runs its syncs with
 	// co-replicas over the cluster's HTTP client.
 	AE *antientropy.Node
+	// AEPeer is the client AE syncs through: the cluster's HTTP client,
+	// wrapped by Options.WrapAntiEntropy if set.
+	AEPeer antientropy.Peer
 	// Gossip is this node's membership view and failure detector.
 	Gossip *gossip.Node
 	srv    *http.Server
@@ -138,6 +145,10 @@ func (l *Local) startNode(id string, peers []string) (*Node, error) {
 		n.Coord.Repair = replicate.NewReadRepair()
 	}
 	n.AE = &antientropy.Node{Self: id, Ring: l.Ring, N: opts.Config.N, Local: n.Store}
+	n.AEPeer = l.Client
+	if opts.WrapAntiEntropy != nil {
+		n.AEPeer = opts.WrapAntiEntropy(id, n.AEPeer)
+	}
 	var gt gossip.Transport = l.Client
 	if opts.WrapGossip != nil {
 		gt = opts.WrapGossip(id, gt)
@@ -198,11 +209,10 @@ func (l *Local) Rebalance(ctx context.Context, viewer string) (rebalance.Report,
 }
 
 // StartAntiEntropy makes every node sync its Merkle trees with each
-// co-replica every interval until Close. Anti-entropy traffic uses the
-// cluster's HTTP client directly, not Options.WrapTransport.
+// co-replica every interval until Close, through Node.AEPeer.
 func (l *Local) StartAntiEntropy(every time.Duration) {
 	for _, n := range l.Nodes {
-		go n.AE.Run(l.bg, l.Client, every)
+		go n.AE.Run(l.bg, n.AEPeer, every)
 	}
 }
 

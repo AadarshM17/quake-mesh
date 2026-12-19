@@ -2,11 +2,13 @@ package chaos
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"sort"
 	"testing"
 	"time"
 
+	"github.com/AadarshM17/quake-mesh/internal/antientropy"
 	"github.com/AadarshM17/quake-mesh/internal/cluster"
 	"github.com/AadarshM17/quake-mesh/internal/ingest"
 	"github.com/AadarshM17/quake-mesh/internal/replay"
@@ -132,4 +134,73 @@ func TestAntiEntropyLoopConverges(t *testing.T) {
 	}
 	t.Logf("n3 missing %d; with anti-entropy every 50 ms on all nodes it held them all after %s",
 		len(gap), time.Since(start).Round(time.Millisecond))
+}
+
+// With WrapAntiEntropy, a partition also cuts Merkle syncs: n3 cannot pull
+// from the far side, and it pulls exactly what it missed once healed.
+func TestAntiEntropyRespectsPartition(t *testing.T) {
+	evs, _, err := replay.Load(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs = evs[:200]
+	var net *Net
+	get := func() *Net {
+		if net == nil {
+			net = New(nil, Options{Seed: 3})
+		}
+		return net
+	}
+	cl, err := cluster.Start(cluster.Options{Nodes: 5, Config: replicate.DefaultConfig,
+		HandoffInterval: -1, NoReadRepair: true,
+		WrapTransport: func(self string, tr replicate.Transport) replicate.Transport {
+			get().inner = tr
+			return net.Transport(self)
+		},
+		WrapAntiEntropy: func(self string, p antientropy.Peer) antientropy.Peer { return get().AntiEntropy(self, p) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	ctx := context.Background()
+	net.Crash("n3")
+	for _, ev := range evs {
+		if _, err := cl.Client.WriteEvent(ctx, cl.Node("n1").URL, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cl.Gate.Wait()
+	net.Restart("n3")
+	gap := missing(cl, "n3", evs)
+	if len(gap) == 0 {
+		t.Fatal("n3 missed nothing")
+	}
+	n3 := cl.Node("n3")
+	net.Partition([]string{"n3"}, []string{"n1", "n2", "n4", "n5"})
+	if _, err := n3.AE.SyncAll(ctx, n3.AEPeer); !errors.Is(err, ErrPartitioned) {
+		t.Fatalf("sync across the partition: %v", err)
+	}
+	if g := missing(cl, "n3", evs); len(g) != len(gap) {
+		t.Fatalf("n3 pulled through a partition: missing %d, was %d", len(g), len(gap))
+	}
+	if net.Counts()[Partitioned] == 0 {
+		t.Fatal("no merkle request was refused")
+	}
+	net.Heal()
+	if _, err := n3.AE.SyncAll(ctx, n3.AEPeer); err != nil {
+		t.Fatal(err)
+	}
+	if g := missing(cl, "n3", evs); len(g) != 0 {
+		t.Fatalf("after heal n3 still missing %d", len(g))
+	}
+	roots := 0
+	for _, e := range net.Log() {
+		if e.Op == "merkle-root" {
+			roots++
+		}
+	}
+	if roots < 8 {
+		t.Fatalf("logged %d merkle-root requests, want one per peer per sync", roots)
+	}
 }

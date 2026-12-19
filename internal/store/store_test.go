@@ -191,3 +191,22 @@ func TestDropTile(t *testing.T) {
 		t.Fatal("re-put after drop")
 	}
 }
+
+func TestResetForgetsEverything(t *testing.T) {
+	s := New()
+	s.Put(rec("us1", 100, "n1", "us1", "ak1"))
+	s.Put(rec("us2", 100, "n1"))
+	s.Reset()
+	if st := s.Stats(); st != (Stats{}) {
+		t.Fatalf("stats after reset %+v", st)
+	}
+	if _, ok := s.Get("ak1"); ok {
+		t.Fatal("alias survived reset")
+	}
+	if len(s.Tile("19_-156")) != 0 || len(s.All()) != 0 {
+		t.Fatal("records survived reset")
+	}
+	if !s.Put(rec("us1", 100, "n1")) {
+		t.Fatal("put after reset must apply")
+	}
+}
