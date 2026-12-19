@@ -30,7 +30,6 @@ package scenario
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -108,45 +107,9 @@ type Result struct {
 
 // Run executes one scenario.
 func Run(ctx context.Context, cfg Config) (Result, error) {
-	if cfg.Nodes == 0 {
-		cfg.Nodes = 5
+	if err := cfg.normalise(); err != nil {
+		return Result{}, err
 	}
-	if cfg.Quorum.N == 0 {
-		cfg.Quorum = replicate.DefaultConfig
-	}
-	if cfg.Healthy == 0 {
-		cfg.Healthy = len(cfg.Events) / 4
-	}
-	if cfg.RoundEvery <= 0 {
-		cfg.RoundEvery = 50
-	}
-	if cfg.MaxRounds <= 0 {
-		cfg.MaxRounds = 200
-	}
-	if len(cfg.Events) == 0 {
-		return Result{}, errors.New("scenario: no events")
-	}
-	if cfg.Healthy > len(cfg.Events) {
-		return Result{}, fmt.Errorf("scenario: %d healthy writes but only %d events", cfg.Healthy, len(cfg.Events))
-	}
-	for _, r := range cfg.ReadQuorums {
-		if r < 1 || r > cfg.Quorum.N {
-			return Result{}, fmt.Errorf("scenario: read quorum %d outside 1..%d", r, cfg.Quorum.N)
-		}
-	}
-	if len(cfg.Split) > 0 {
-		sum := 0
-		for _, k := range cfg.Split {
-			if k < 1 {
-				return Result{}, fmt.Errorf("scenario: empty partition group in %v", cfg.Split)
-			}
-			sum += k
-		}
-		if sum != cfg.Nodes || len(cfg.Split) < 2 {
-			return Result{}, fmt.Errorf("scenario: partition %v must split %d nodes into at least 2 groups", cfg.Split, cfg.Nodes)
-		}
-	}
-
 	var net *chaos.Net
 	cl, err := cluster.Start(cluster.Options{Nodes: cfg.Nodes, Config: cfg.Quorum,
 		HandoffInterval: -1, NoReadRepair: true,
