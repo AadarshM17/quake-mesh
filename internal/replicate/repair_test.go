@@ -30,6 +30,7 @@ func TestReadRepairUpdatesStaleReplica(t *testing.T) {
 	if _, err := c.coords[owners[0]].Write(ctx, rec("us1", tile, 2)); err != nil {
 		t.Fatal(err)
 	}
+	waitRefused(t, c, owners[2], 1)
 	c.net.setDown(false, owners[2])
 	if r, _ := c.net.stores[owners[2]].Get("us1"); r.Event.Updated != 1 {
 		t.Fatalf("setup: %s holds v%d, want stale v1", owners[2], r.Event.Updated)
@@ -69,6 +70,7 @@ func TestReadRepairFillsMissingCopy(t *testing.T) {
 	if _, err := c.coords[owners[1]].Write(ctx, rec("ak9", tile, 5)); err != nil {
 		t.Fatal(err)
 	}
+	waitRefused(t, c, owners[0], 1)
 	c.net.setDown(false, owners[0])
 	if _, ok := c.net.stores[owners[0]].Get("ak9"); ok {
 		t.Fatal("setup: down owner got the write")

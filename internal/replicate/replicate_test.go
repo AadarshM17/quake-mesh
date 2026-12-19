@@ -18,6 +18,8 @@ type memNet struct {
 	mu     sync.Mutex
 	stores map[string]*store.Store
 	down   map[string]bool
+	// refused counts PutReplica calls rejected because the node was down.
+	refused map[string]int
 }
 
 var errDown = errors.New("node down")
@@ -37,9 +39,13 @@ func (m *memNet) setDown(down bool, nodes ...string) {
 }
 
 func (m *memNet) PutReplica(_ context.Context, n string, r store.Record) error {
-	if m.isDown(n) {
+	m.mu.Lock()
+	if m.down[n] {
+		m.refused[n]++
+		m.mu.Unlock()
 		return errDown
 	}
+	m.mu.Unlock()
 	m.stores[n].Put(r)
 	return nil
 }
@@ -59,7 +65,7 @@ type cluster struct {
 }
 
 func newCluster(cfg Config, nodes ...string) *cluster {
-	net := &memNet{stores: map[string]*store.Store{}, down: map[string]bool{}}
+	net := &memNet{stores: map[string]*store.Store{}, down: map[string]bool{}, refused: map[string]int{}}
 	rg := ring.New(64, nodes...)
 	c := &cluster{net: net, ring: rg, coords: map[string]*Coordinator{}}
 	for _, n := range nodes {
@@ -99,6 +105,27 @@ func waitAll(t *testing.T, c *cluster, tile ingest.Tile, id string, updated int6
 			}
 			time.Sleep(time.Millisecond)
 		}
+	}
+}
+
+// waitRefused waits until node has refused want puts while down. Write
+// returns after W acks, so its put to a down owner may still be in flight;
+// a test that brings the owner back before that put is refused lets the
+// write land after all.
+func waitRefused(t *testing.T, c *cluster, node string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c.net.mu.Lock()
+		got := c.net.refused[node]
+		c.net.mu.Unlock()
+		if got >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s refused %d puts, want %d", node, got, want)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
