@@ -98,7 +98,7 @@ Node API:
 | Route | What it does |
 |---|---|
 | `PUT /events/{id}` | Client write. The receiving node computes the tile and coordinates a quorum write. 503 if fewer than W replicas acknowledge. |
-| `GET /events/{id}?tile=T` | Quorum read. `tile` is required because placement is by tile. 404 if no replica has it. |
+| `GET /events/{id}?tile=T` | Quorum read. `tile` is required because placement is by tile. 404 if no replica has it. An optional `r` (1 to N) sets the read quorum of this request; 503 if fewer replicas answer. |
 | `PUT /replica/events/{id}` | Store a record in this node only (called by coordinators). |
 | `GET /replica/events/{id}` | Read this node's local copy. |
 | `GET /tiles/{tile}/events` | This node's local records for one tile. |

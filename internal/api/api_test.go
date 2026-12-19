@@ -96,6 +96,9 @@ func TestBadRequests(t *testing.T) {
 		{"PUT", "/events/a", `{"id":"a","colour":"red"}`, 400},   // unknown field
 		{"PUT", "/events/a", `{`, 400},
 		{"GET", "/events/a", ``, 400}, // tile missing
+		{"GET", "/events/a?tile=0_0&r=0", ``, 400},
+		{"GET", "/events/a?tile=0_0&r=4", ``, 400}, // more than N
+		{"GET", "/events/a?tile=0_0&r=two", ``, 400},
 		{"PUT", "/replica/events/a", `{"event":{"id":"b"}}`, 400},
 		{"GET", "/replica/events/a", ``, 404},
 		{"DELETE", "/events/a", ``, 405},
@@ -345,5 +348,29 @@ func TestGossipOffIs404(t *testing.T) {
 	}
 	if st.Membership != nil || st.Gossip != nil {
 		t.Fatalf("gossip section without gossip: %+v", st)
+	}
+}
+
+// The r query parameter sets the read quorum of one GET: with two of three
+// replicas down, R=1 still answers and R=2 gets 503.
+func TestReadQuorumParameter(t *testing.T) {
+	tc := newTestCluster(t, "n1", "n2", "n3")
+	ctx := context.Background()
+	ev := noto()
+	if _, err := tc.client.WriteEvent(ctx, tc.servers["n1"].URL, ev); err != nil {
+		t.Fatal(err)
+	}
+	rr, err := tc.client.ReadEventQuorum(ctx, tc.servers["n1"].URL, "37_137", ev.ID, 3)
+	if err != nil || !rr.Found || rr.Replies != 3 {
+		t.Fatalf("R=3: rr=%+v err=%v", rr, err)
+	}
+	tc.servers["n2"].Close()
+	tc.servers["n3"].Close()
+	rr, err = tc.client.ReadEventQuorum(ctx, tc.servers["n1"].URL, "37_137", ev.ID, 1)
+	if err != nil || !rr.Found || rr.Replies != 1 {
+		t.Fatalf("R=1: rr=%+v err=%v", rr, err)
+	}
+	if _, err := tc.client.ReadEventQuorum(ctx, tc.servers["n1"].URL, "37_137", ev.ID, 2); err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("R=2: err = %v, want 503", err)
 	}
 }

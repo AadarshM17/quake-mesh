@@ -45,6 +45,9 @@ func (c Config) Validate() error {
 // ErrQuorum means too few replicas answered.
 var ErrQuorum = errors.New("quorum not reached")
 
+// ErrBadQuorum means a request asked for a quorum outside 1..N.
+var ErrBadQuorum = errors.New("bad quorum")
+
 // Coordinator runs quorum operations on behalf of one node.
 type Coordinator struct {
 	Self      string
@@ -175,7 +178,19 @@ func (c *Coordinator) Write(ctx context.Context, r store.Record) (WriteResult, e
 // collected after the read returns and every stale or missing replica is
 // repaired in the background.
 func (c *Coordinator) Read(ctx context.Context, tile ingest.Tile, id string) (ReadResult, error) {
-	owners, err := c.owners(tile, c.Config.R)
+	return c.ReadQuorum(ctx, tile, id, 0)
+}
+
+// ReadQuorum is Read with a read quorum of r replies for this request only;
+// r = 0 uses c.Config.R. r must be between 0 and N.
+func (c *Coordinator) ReadQuorum(ctx context.Context, tile ingest.Tile, id string, r int) (ReadResult, error) {
+	if r == 0 {
+		r = c.Config.R
+	}
+	if r < 1 || r > c.Config.N {
+		return ReadResult{}, fmt.Errorf("%w: read quorum %d, N=%d", ErrBadQuorum, r, c.Config.N)
+	}
+	owners, err := c.owners(tile, r)
 	res := ReadResult{Replicas: owners}
 	if err != nil {
 		return res, err
@@ -209,7 +224,7 @@ func (c *Coordinator) Read(ctx context.Context, tile ingest.Tile, id string) (Re
 		}
 		if rp.err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", rp.node, rp.err))
-			if len(errs) > len(owners)-c.Config.R {
+			if len(errs) > len(owners)-r {
 				return res, fmt.Errorf("%w: read %s: %w", ErrQuorum, id, errors.Join(errs...))
 			}
 			continue
@@ -219,7 +234,7 @@ func (c *Coordinator) Read(ctx context.Context, tile ingest.Tile, id string) (Re
 		if rp.found && (!res.Found || store.Newer(rp.rec, res.Record)) {
 			res.Record, res.Found = rp.rec, true
 		}
-		if res.Replies >= c.Config.R {
+		if res.Replies >= r {
 			if c.Repair != nil {
 				repairing = true
 				c.Repair.wg.Add(1)

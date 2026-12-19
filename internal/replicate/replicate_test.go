@@ -212,3 +212,41 @@ func TestTooFewNodesForQuorum(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// A per-request quorum overrides Config.R: one replica holds an older
+// version, so R=1 from that replica returns it while R=3 returns the newest.
+func TestReadQuorumOverride(t *testing.T) {
+	c := newCluster(DefaultConfig, "n1", "n2", "n3")
+	ctx := context.Background()
+	tile := ingest.Tile("0_0")
+	if _, err := c.coords["n1"].Write(ctx, rec("a", tile, 1)); err != nil {
+		t.Fatal(err)
+	}
+	waitAll(t, c, tile, "a", 1)
+	c.net.setDown(true, "n3")
+	if _, err := c.coords["n1"].Write(ctx, rec("a", tile, 2)); err != nil {
+		t.Fatal(err)
+	}
+	waitRefused(t, c, "n3", 1)
+	// n3 still holds v1. Cut n3 off from the others, so its only reply is
+	// its own local copy.
+	c.net.setDown(false, "n3")
+	c.net.setDown(true, "n1", "n2")
+	res, err := c.coords["n3"].ReadQuorum(ctx, tile, "a", 1)
+	if err != nil || res.Record.Event.Updated != 1 || res.Replies != 1 {
+		t.Fatalf("R=1: res=%+v err=%v", res, err)
+	}
+	if _, err := c.coords["n3"].ReadQuorum(ctx, tile, "a", 2); !errors.Is(err, ErrQuorum) {
+		t.Fatalf("R=2 with two replicas down: err = %v", err)
+	}
+	c.net.setDown(false, "n1", "n2")
+	res, err = c.coords["n3"].ReadQuorum(ctx, tile, "a", 3)
+	if err != nil || res.Record.Event.Updated != 2 || res.Replies != 3 {
+		t.Fatalf("R=3: res=%+v err=%v", res, err)
+	}
+	for _, r := range []int{-1, 4} {
+		if _, err := c.coords["n1"].ReadQuorum(ctx, tile, "a", r); !errors.Is(err, ErrBadQuorum) {
+			t.Fatalf("r=%d: err = %v", r, err)
+		}
+	}
+}
