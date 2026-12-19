@@ -9,7 +9,7 @@ No account, key or sign-in is needed.
 |---|---|---|---|
 | USGS Earthquake Catalog, FDSN Event Web Service, GeoJSON query for January 2024, M2.5+ | https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=2024-01-01&endtime=2024-02-01&minmagnitude=2.5 | US Government work, public domain (USGS) | 2026-12-18 |
 | FDSN Event service documentation (parameters and fields) | https://earthquake.usgs.gov/fdsnws/event/1/ | US Government work, public domain (USGS) | 2026-12-18 |
-| USGS real-time summary feed, past day (planned live mode, not used yet) | https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson | US Government work, public domain (USGS) | not yet fetched |
+| USGS real-time summary feed, past day (live mode, `quakectl poll`; not committed) | https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson | US Government work, public domain (USGS) | 2026-12-19 |
 
 ## Committed extract
 
@@ -31,6 +31,24 @@ Facts about the extract (counted from the file):
 The historical query returns only the latest revision of each event, so the
 extract contains no older revisions. Any older revision used in a later test or
 replay will be derived from these records and labelled as derived.
+
+## Live feed
+
+`go run ./cmd/quakectl poll -polls 2 -every 10s` fetched the past-day summary
+feed on 2026-12-19 at 08:04 UTC, once per node for 5 nodes, then again 10 s
+later with `If-Modified-Since`:
+
+- First round: 5 replies of 200, each with `Last-Modified: Sat, 19 Dec 2026
+  08:03:30 GMT` and 201 features, all parsed (0 skipped).
+- Second round: 5 replies of 304 and no body.
+- Each event was kept by exactly one node, its tile's primary: 26, 28, 36,
+  46 and 65 events on n1 to n5.
+
+Nothing from the live feed is committed: it covers only the last 24 hours and
+changes every minute, so a later run sees different events. The feed has the
+same GeoJSON layout as the query above, so the same parser reads both, and
+the poller tests serve the committed extract as a stand-in feed. No key or
+sign-in is needed; requests carry the User-Agent `quake-mesh-feed/0.1`.
 
 ## Re-fetching
 

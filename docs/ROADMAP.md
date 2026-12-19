@@ -18,7 +18,7 @@ comes with its own tests.
 8. `quakectl chaos`: partition, heal and crash scenarios; convergence p50/p99
    over 50 seeds; lost acknowledged writes. Done.
 9. Stale-read rate and read availability by quorum setting during a split. Done.
-10. Live USGS feed polling with If-Modified-Since and backoff.
+10. Live USGS feed polling with If-Modified-Since and backoff. Done.
 11. Upstream load: tile-owned polling against independent pollers.
 12. `GET /query?bbox=&minmag=` and `/metrics`.
 13. OpenAPI 3 spec and a contract test.

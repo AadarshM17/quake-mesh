@@ -11,8 +11,10 @@ store merge, SWIM-style gossip membership with failure detection, ring
 rebalancing with tile handoff when members join or leave, and `quakectl
 chaos`, which runs seeded partition, heal and crash scenarios and measures
 convergence, lost writes, and read availability and stale reads at R=1
-against R=2 during the split. Later items, such as live USGS polling and a
-multi-process deployment, are listed in order in
+against R=2 during the split, and `quakectl poll`, which polls the live
+USGS feed with If-Modified-Since and backoff, each node keeping only the
+events in its primary tiles. Later items, such as an upstream-load
+comparison and a multi-process deployment, are listed in order in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ![Real output of quakectl run and quakectl bench](docs/quakectl-run.png)
@@ -91,8 +93,9 @@ flowchart LR
 | `internal/replay` | Feed events in origin-time order through each tile's primary |
 | `internal/chaos` | Seeded fault-injecting `Transport` for replica, gossip and anti-entropy messages: drop, delay, reorder, partition, crash and restart |
 | `internal/scenario` | Seeded split, divergent writes, crash, heal and round-by-round convergence on an HTTP cluster; measures divergence, rounds to equal Merkle roots and lost acknowledged writes |
+| `internal/feed` | Poll the USGS summary feed: If-Modified-Since from the last parsed body's Last-Modified, doubling backoff on errors, 5xx, 429 and malformed bodies (Retry-After honoured), and a Keep filter for a node's primary tiles |
 | `internal/stats` | Nearest-rank percentiles for the measurements |
-| `cmd/quakectl` | `run` (replay and verify), `bench` (latency) and `chaos` (partition, heal and crash scenarios) |
+| `cmd/quakectl` | `run` (replay and verify), `bench` (latency) and `chaos` (partition, heal and crash scenarios) and `poll` (live feed into the cluster) |
 
 Node API:
 
@@ -605,6 +608,67 @@ runs all 50 seeds and checks that R=2 gave no stale answer while R=1 gave
 some and answered more; it takes about a minute, so it is skipped under `-race`
 and with `-short`, and CI runs it in its own step.
 
+### Live feed polling
+
+`internal/feed.Poller` fetches one feed URL (by default
+[all_day.geojson](https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson)).
+After a 200 whose body parses as a FeatureCollection it stores the
+`Last-Modified` header and sends it as `If-Modified-Since` on the next
+request, so an unchanged feed answers 304 with no body. A 200 whose body is
+empty, truncated or not a FeatureCollection is a failure and does not move
+`Last-Modified`, so the next poll fetches the whole feed again; single bad
+features are skipped and reported, as in the extract. Failures in a row
+(network errors, 5xx, other non-2xx, 429, malformed bodies) wait
+`MinBackoff` (5 s), then double up to `MaxBackoff` (10 min); a 429 or 503
+waits at least its `Retry-After`, in seconds or as an HTTP date, up to the
+cap. A 200 or 304 resets the count and waits `Interval` (1 min; USGS
+regenerates the feed about once a minute). `feed.PrimaryOf(ring, node)`
+keeps only the events whose tile has `node` as its primary and follows ring
+changes.
+
+`go test -race ./internal/feed` checks each case against `httptest` servers:
+200 then 304 with the stored date sent back, a 200 without `Last-Modified`,
+four 429s in a row (10 s, then a 30 s `Retry-After` over a 20 s backoff, a
+90 s HTTP-date over 40 s, and a one-hour `Retry-After` capped at 2 min)
+followed by a 304, five malformed bodies, 500s doubling 1, 2, 4, 5, 5 s
+against a 5 s cap, an unreachable server, and five pollers on a 5-node ring
+splitting the 1,000-event extract so that each event is kept exactly once,
+by its tile's primary.
+
+`quakectl poll` starts the 5-node cluster and gives every node its own
+poller. Each node writes the events it keeps through itself as a quorum
+write; at the end every kept event is read back with a quorum read.
+`go run ./cmd/quakectl poll -polls 2 -every 10s` against the live feed on
+2026-12-19 at 08:04 UTC (the counts are from that moment; the feed changes
+every minute):
+
+```
+poll  node  status  events  kept (primary)  written  skipped  Last-Modified                  next poll in  error
+1     n1    200     201     26              26       0        Sat, 19 Dec 2026 08:03:30 GMT  10s           -
+1     n2    200     201     28              28       0        Sat, 19 Dec 2026 08:03:30 GMT  10s           -
+1     n3    200     201     36              36       0        Sat, 19 Dec 2026 08:03:30 GMT  10s           -
+1     n4    200     201     46              46       0        Sat, 19 Dec 2026 08:03:30 GMT  10s           -
+1     n5    200     201     65              65       0        Sat, 19 Dec 2026 08:03:30 GMT  10s           -
+2     n1    304     0       0               0        0        Sat, 19 Dec 2026 08:03:30 GMT  10s           -
+2     n2    304     0       0               0        0        Sat, 19 Dec 2026 08:03:30 GMT  10s           -
+2     n3    304     0       0               0        0        Sat, 19 Dec 2026 08:03:30 GMT  10s           -
+2     n4    304     0       0               0        0        Sat, 19 Dec 2026 08:03:30 GMT  10s           -
+2     n5    304     0       0               0        0        Sat, 19 Dec 2026 08:03:30 GMT  10s           -
+requests: 10 GETs to the feed; 5 x 200 5 x 304
+kept:    201 distinct events, 0 kept by more than one node; n1 26 n2 28 n3 36 n4 46 n5 65
+verify:  201/201 quorum reads returned the polled revision or newer, 0 writes failed
+```
+
+Each of the 201 events was written once, through its tile's primary, and a
+quorum read returned it; no event was written by two pollers. The
+second round cost five 304s and no bodies. Tile ownership removes the
+duplicate writes, not the duplicate downloads: the feed is one file for the
+whole world, so each node still fetches it. Measuring that upstream load
+against independent pollers is the next roadmap item.
+`TestPollKeepsEachEventOnce` and `TestPollBacksOffAfter429` in
+`cmd/quakectl` run the command against a stand-in feed that serves the
+committed extract; CI does not contact USGS.
+
 ## How to run
 
 Needs Go 1.22 or newer. No other dependencies.
@@ -617,6 +681,8 @@ go run ./cmd/quakectl run -derived  # also replay derived older versions
 go run ./cmd/quakectl run -nodes 7 -n 3 -w 1 -r 1   # other cluster shapes
 go run ./cmd/quakectl chaos --seed 7 --partition 2/3  # one scenario with its timeline
 go run ./cmd/quakectl chaos -seed 1 -runs 50          # 50 seeds, p50/p99 and lost writes
+
+go run ./cmd/quakectl poll -polls 2 -every 10s       # live USGS feed (network needed)
 
 go run ./cmd/fetchusgs              # re-download the extract (network needed)
 scripts/screenshot.sh /path/to/chrome   # re-render docs/quakectl-run.png
@@ -684,6 +750,10 @@ and pull request.
   revisions. The `-derived` replay and the store tests use derived older
   single-network versions instead, labelled as derived; they are not
   observed USGS revisions and only differ in id, ids and updated time.
+- The live poller keeps its `Last-Modified` in memory, so a restarted node
+  fetches the full feed once. Backoff has no jitter, so nodes that fail
+  together retry together. `quakectl poll` runs a fixed number of polls and
+  does not yet run inside a long-lived node.
 - All nodes run in one process on loopback. There is no multi-process or
   container deployment yet, and latency numbers do not include a real network.
 - Tile ownership is uneven at 128 virtual nodes (up to 17% over fair share in
