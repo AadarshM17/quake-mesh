@@ -79,6 +79,9 @@ jobs:
       - name: one frame of quakectl top
         run: go run ./cmd/quakectl top -n 1
 
+      - name: screenshot transcripts (restarts the cluster empty, replays the extract with n5 stopped and restarted)
+        run: scripts/demo-screenshots.sh --text-only
+
       - name: node logs
         if: always()
         run: docker compose logs

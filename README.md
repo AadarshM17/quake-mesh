@@ -18,10 +18,23 @@ requests and events transferred by independent, tile-filtered and
 feed-owned polling of a recorded feed, and `quakectl serve`, which runs
 one node per process, with a Dockerfile and a 5-node docker compose
 cluster, and `quakectl status` and `quakectl top`, which print one node's
-view and a live cluster view. Later items are listed in order in
+view and a live cluster view, with screenshots of `top` and of the chaos
+timeline captured by a script. Later items are listed in order in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ![Real output of quakectl run and quakectl bench](docs/quakectl-run.png)
+
+`quakectl top` during the January 2024 replay into the 5-node docker compose
+cluster, with n5 stopped for events 501 to 750 and restarted for the rest
+([details](#screenshots-top-during-the-replay-and-the-chaos-timeline)):
+
+![Real output of quakectl top during the replay](docs/quakectl-top.png)
+
+`quakectl chaos --seed 7 --partition 2/3`: the split, divergent writes on
+both sides, reads during the split, the heal and the rounds until every
+pair's Merkle roots match:
+
+![Real output of quakectl chaos --seed 7 --partition 2/3](docs/quakectl-chaos.png)
 
 ## Problem
 
@@ -895,6 +908,47 @@ agree with the four n5 pairs not compared. Two seconds after restarting n5
 with an empty store, it was `alive` with 86 events, lag 0, and 10/10 pairs
 agreed.
 
+### Screenshots: `top` during the replay and the chaos timeline
+
+`scripts/demo-screenshots.sh` makes the two images above from real runs. It
+writes each run's terminal output to a transcript, `docs/quakectl-top.txt`
+and `docs/quakectl-chaos.txt`, and renders it with headless Chrome to
+`docs/quakectl-top.png` and `docs/quakectl-chaos.png`
+(`--text-only` writes the transcripts without Chrome).
+
+For `top` it starts the docker compose cluster empty and feeds it the
+extract with `quakectl replay`, which writes a slice of the 1,000 events in
+origin-time order into a running cluster, one quorum write at a time,
+through the given nodes in turn (`-from`, `-count`, `-through`; `-wait`
+first waits for every node to see every peer alive). The script writes
+events 1 to 500 through all five nodes, stops n5's container, waits 5
+seconds, writes events 501 to 750 through n1 to n4 and prints a frame;
+then it starts n5 again, writes events 751 to 1,000 through all five and
+polls `top -n 1` once a second until every pair agrees and no node is
+owed a write. In the run committed (a second run printed the same counts
+in the first frame):
+
+| frame | n1 / n2 / n3 / n4 / n5 events | n5 | lag of n5 | pairs agreeing |
+|---|---|---|---|---|
+| n5 stopped, after event 750 | 483 / 384 / 453 / 408 / - | dead | 170 | 6/10 (the 4 n5 pairs not compared) |
+| n5 restarted, 4 s after event 1,000 | 626 / 543 / 590 / 556 / 685 | alive | 0 | 10/10 |
+
+Every write in all three slices was acknowledged (W=2 needs two of a
+tile's three owners, so one stopped node does not block writes), and the
+second frame's events add up to 3,000, three copies of each event. n5
+came back with an empty store and refilled from the hints held for it and
+from anti-entropy.
+
+The chaos image is the same seed 7 run as the timeline in
+[Chaos scenarios](#chaos-scenarios-partition-heal-and-crash); its counts
+repeat exactly and only the times move. `TestChaosScreenshotTranscript`
+reruns the scenario and fails if `docs/quakectl-chaos.txt` differs from
+today's output in anything but the times, and `TestTopScreenshotTranscript`
+checks the committed `top` frames: n5 down and owed writes with 6/10 pairs
+agreeing, then every node alive with no lag, 10/10 pairs and 3,000 copies.
+`TestReplayIntoServeProcesses` runs `quakectl replay` against three
+`quakectl serve` processes, one of them stopped halfway.
+
 ## How to run
 
 Needs Go 1.22 or newer. No other dependencies.
@@ -915,9 +969,11 @@ go run ./cmd/quakectl serve -id n1 -addr :7001 -peers n1=http://localhost:7001,n
 docker compose up -d --build        # 5 nodes on localhost:7001-7005
 go run ./cmd/quakectl status -addr http://localhost:7001  # one node's view
 go run ./cmd/quakectl top           # live view of the compose cluster (Ctrl-C to quit)
+go run ./cmd/quakectl replay -wait 60s -count 500   # write events 1-500 of the extract into it
 
 go run ./cmd/fetchusgs              # re-download the extract (network needed)
 scripts/screenshot.sh /path/to/chrome   # re-render docs/quakectl-run.png
+scripts/demo-screenshots.sh [/path/to/chrome]  # re-capture docs/quakectl-top.png and docs/quakectl-chaos.png (Docker needed)
 ```
 
 CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
@@ -926,8 +982,8 @@ GeoJSON parser, `quakectl run` with and without `-derived`, the seed 7
 `quakectl chaos` scenario, one simulated hour of `quakectl load` and one
 round of `quakectl bench` on every push
 and pull request. A second job builds the Docker image, starts the 5-node
-compose cluster, runs `TestExternalCluster` against it and prints one
-frame of `quakectl top`.
+compose cluster, runs `TestExternalCluster` against it, prints one
+frame of `quakectl top`, and runs `scripts/demo-screenshots.sh --text-only`.
 
 ## Limitations
 
