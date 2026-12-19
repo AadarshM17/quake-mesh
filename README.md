@@ -7,9 +7,9 @@ answer reads with a read quorum.
 
 This is the foundation of the project plus a seeded fault injector, hinted
 handoff, read repair, Merkle-tree anti-entropy, property tests of the
-store merge and SWIM-style gossip membership with failure detection. Ring
-rebalancing on membership change and the `quakectl chaos` scenarios
-described in [docs/DESIGN.md](docs/DESIGN.md) are not built yet;
+store merge, SWIM-style gossip membership with failure detection, and ring
+rebalancing with tile handoff when members join or leave. The `quakectl
+chaos` scenarios described in [docs/DESIGN.md](docs/DESIGN.md) are not built yet;
 [docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
 
 ![Real output of quakectl run and quakectl bench](docs/quakectl-run.png)
@@ -81,6 +81,7 @@ flowchart LR
 | `internal/store` | Per-node LWW store with id-alias merging and a tile index |
 | `internal/replicate` | Quorum write fan-out and quorum reads over a `Transport` interface; bounded hinted handoff; read repair |
 | `internal/gossip` | SWIM-style membership: round-robin probes, ping-req through helpers, suspect and dead states with incarnation numbers, refutation and rejoin |
+| `internal/rebalance` | Ring membership from the gossip view (every member not dead); on a change, the tiles whose owner set changed are handed from their live old owners to the owners they gained, and dropped by nodes that lost them |
 | `internal/antientropy` | Merkle tree per pair of co-replicas over their shared tiles; top-down comparison and transfer of only the differing records |
 | `internal/api` | Node HTTP routes and the client nodes use to call each other |
 | `internal/cluster` | Start N nodes in one process, each on its own loopback port |
@@ -98,7 +99,7 @@ Node API:
 | `PUT /replica/events/{id}` | Store a record in this node only (called by coordinators). |
 | `GET /replica/events/{id}` | Read this node's local copy. |
 | `GET /tiles/{tile}/events` | This node's local records for one tile. |
-| `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for, hint counters (`pending`, `max`, `stored`, `delivered`, `dropped`, `byTarget`) and read-repair counters (`reads`, `repaired`, `failed`), anti-entropy counters (`syncs`, `equal`, `roundTrips`, `tiles`, `pulled`, `pushed`, `failed`), the gossip `membership` list (`id`, `state`, `incarnation`) and gossip counters (`rounds`, `pings`, `acks`, `pingReqs`, `suspected`, `declared`, `refuted`, `reconnects`). |
+| `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for, hint counters (`pending`, `max`, `stored`, `delivered`, `dropped`, `byTarget`) and read-repair counters (`reads`, `repaired`, `failed`), anti-entropy counters (`syncs`, `equal`, `roundTrips`, `tiles`, `pulled`, `pushed`, `failed`), the gossip `membership` list (`id`, `state`, `incarnation`) and gossip counters (`rounds`, `pings`, `acks`, `pingReqs`, `suspected`, `declared`, `refuted`, `reconnects`) and rebalance totals (`changes`, `movedTiles`, `sent`, `failed`, `dropped`). |
 | `GET /merkle/{peer}` | Root hash, height and leaf count of this node's tree over the tiles it shares with `peer`. 404 if `peer` is not a member. |
 | `GET /merkle/{peer}/children?level=L&i=a,b` | Child hashes of tree nodes `a`, `b` at level `L` (leaves are level 0; up to 256 indexes). |
 | `GET /merkle/{peer}/leaves?i=a,b` | The tiles at leaf indexes `a`, `b` and the `(id, updated, origin)` digests this node holds in each. |
@@ -377,6 +378,74 @@ rounds each), live nodes were suspected 8 times, refuted 8 times and never
 declared dead. Turning refutation off makes the rejoin part of the test
 fail on seed 1.
 
+### Ring rebalancing
+
+`cluster.Local.Rebalance(ctx, viewer)` puts every member that node
+`viewer`'s gossip view does not hold dead on the ring (suspects stay, so a
+refuted suspicion moves nothing) and hands off data in two steps:
+
+1. The ring switches under a write gate shared by all coordinators. A quorum
+   write holds the gate from reading its owners until all N puts finished,
+   including the ones still running after it answered the client, so the
+   switch waits for every write routed by the old ring and new writes wait
+   the few microseconds the switch takes.
+2. For every tile whose set of N owners changed, every live old owner sends
+   the records it holds in that tile to each owner the tile gained, and a
+   node that is no longer an owner drops the tile once all of its sends were
+   acknowledged. All old owners send, not one, so a record one of them
+   missed still arrives; that costs up to 3 sends per record. A failed send
+   keeps the old copy and is reported. Pending hints for a removed member
+   are dropped, since its tiles now live elsewhere.
+
+`cluster.Local.AddNode()` starts a new node with an empty store; the others
+learn of it from its gossip pings. `/cluster/status` reports the totals.
+
+`go test -count=1 -v -run Rebalance ./internal/chaos`, 5-node HTTP cluster,
+N=3, W=2, R=2, hinted handoff and read repair off so only the rebalance
+moves data, 10% of replica and gossip messages delayed by up to 10 ms, the
+1,000-event extract replayed by 4 workers through each tile's first live
+owner. After write 300 n6 starts, and once every node has it alive the ring
+is rebalanced from n1's view while writes 300 onward run. After write 600
+n3 crashes, and once every live node has it dead the ring is rebalanced
+again while writes 800 onward run. Seeds 1 to 3, one run on the same
+machine:
+
+| seed | change | tiles moved (of 64,800) | moved tiles holding data | records sent | records dropped | hints dropped | gossip rounds before |
+|---|---|---|---|---|---|---|---|
+| 1 | n6 joins | 31,886 | 193 | 806 | 164 | 0 | 3 |
+| 1 | n3 leaves | 31,036 | 241 | 990 | 0 | 75 | 5 |
+| 2 | n6 joins | 31,886 | 193 | 807 | 165 | 0 | 3 |
+| 2 | n3 leaves | 31,036 | 241 | 990 | 0 | 49 | 4 |
+| 3 | n6 joins | 31,886 | 193 | 806 | 165 | 0 | 3 |
+| 3 | n3 leaves | 31,036 | 241 | 990 | 0 | 88 | 5 |
+
+- All 1,000 writes were acknowledged. Afterwards every event was on exactly
+  its 3 owners on the final ring `n1 n2 n4 n5 n6` and on no other live node,
+  and a quorum read of each event, rotating over the live nodes, returned it.
+- With 6 members and N=3 a new node is one of the 3 owners of about half the
+  tiles, so a join changes about half the owner sets; the 64,800-tile scan
+  is the same for every seed. Sent and dropped counts move by one or two
+  between runs because writes finish concurrently with the handoff; the
+  leave drops nothing because n3, the only node that lost tiles, is dead.
+- Each rebalance took 164 to 274 ms, during which 279 to 280 writes after
+  the join and 191 to 290 after the leave finished.
+- Without the handoff step (ring changed, no records sent) the test fails
+  on seed 1: an event was still on its old owners n1, n2, n5 while the ring
+  named n1, n2, n6. Without the write gate it still passed (8 runs, with no
+  delays and with 20% of messages delayed up to 20 ms): the 64,800-tile diff
+  takes longer than the injected delays, so old puts had landed before the
+  handoff scanned the stores.
+  `TestGateWaitsForBackgroundPuts` in `internal/replicate` covers the gate
+  directly: a ring change waits for a put that is still running after its
+  write returned.
+
+`internal/rebalance` checks the same on in-memory stores without HTTP: a
+join of n6 to the 5-node ring changed 31,886 tile owner sets, sent 1,614
+records (each of the 538 records n6 now owns, from each of its 3 old
+owners) and dropped 538 from the nodes that lost those tiles; n3 leaving
+then sent 990 and dropped 0. An old owner that had lost every record does
+not stop the new owner from getting them, and a refused send drops nothing.
+
 ## How to run
 
 Needs Go 1.22 or newer. No other dependencies.
@@ -419,10 +488,16 @@ CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
 - A hint is stored on any failed put, including a timeout where the replica
   did store the record; redelivery is then a harmless duplicate. Writes that
   missed W are hinted too, so a failed client write can still land later.
-- Gossip membership is not used for placement yet: the ring is built once
-  from the node list, and coordinators still send to dead owners (hinted
-  handoff covers them). The membership list is fixed at start; there is no
-  join of a node the others have never heard of.
+- The in-process cluster shares one ring, set from one node's gossip view
+  when the caller runs `Rebalance`; separate processes would each need their
+  own ring and a way to agree on when to switch. The write gate is an
+  in-process lock for the same reason. Read repair, hint delivery and
+  anti-entropy do not hold the gate, so they can leave an extra copy on a
+  node that no longer owns a tile (never a missing one). Between a crash
+  and the gossip verdict, coordinators still send to the dead owner and
+  writes need W of the other two. Records are sent one request each, not in
+  batches, and every old owner sends, so a join costs up to 3 sends per
+  moved record.
 - Gossip rounds are counted per node, not in wall-clock time, and every
   message carries the whole member list, which is fine for 5 nodes but not
   for hundreds. The detection bounds above are measured for 5 nodes with

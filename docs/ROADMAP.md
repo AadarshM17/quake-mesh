@@ -14,7 +14,7 @@ comes with its own tests.
 4. Merkle-tree anti-entropy between replicas. Done.
 5. LWW merge property tests and a derived-revision replay (labelled as derived). Done.
 6. SWIM-style gossip membership with failure detection. Done.
-7. Ring rebalancing and tile handoff on membership change.
+7. Ring rebalancing and tile handoff on membership change. Done.
 8. `quakectl chaos`: partition, heal and crash scenarios; convergence p50/p99
    over 50 seeds; lost acknowledged writes.
 9. Stale-read rate and read availability by quorum setting during a split.
