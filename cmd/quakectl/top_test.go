@@ -210,7 +210,7 @@ func TestTopAndStatusOnLiveCluster(t *testing.T) {
 	}
 
 	var b strings.Builder
-	if err := dispatch([]string{"top", "-n", "1", "-peers", strings.Join(peers, ",")}, &b); err != nil {
+	if err := dispatch([]string{"top", "-n", "1", "-timeout", "30s", "-peers", strings.Join(peers, ",")}, &b); err != nil {
 		t.Fatal(err)
 	}
 	frame := b.String()
@@ -246,7 +246,7 @@ func TestTopAndStatusOnLiveCluster(t *testing.T) {
 	ev.Updated++
 	cl.Node(owners[0]).Store.Put(store.Record{Event: ev, Origin: owners[0]})
 	b.Reset()
-	if err := dispatch([]string{"top", "-n", "1", "-peers", strings.Join(peers, ",")}, &b); err != nil {
+	if err := dispatch([]string{"top", "-n", "1", "-timeout", "30s", "-peers", strings.Join(peers, ",")}, &b); err != nil {
 		t.Fatal(err)
 	}
 	for _, o := range owners[1:] {

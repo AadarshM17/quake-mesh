@@ -381,9 +381,10 @@ func topCmd(args []string, out io.Writer) error {
 	tick := time.NewTicker(*every)
 	defer tick.Stop()
 	for i := 0; *frames == 0 || i < *frames; i++ {
-		fctx, cancel := context.WithTimeout(ctx, *timeout)
-		v := collect(fctx, c, pm, time.Now())
-		cancel()
+		// The client's Timeout bounds each request; a frame-wide deadline
+		// would make the Merkle-root calls, which run after the status
+		// calls and two per pair in sequence, share one -timeout.
+		v := collect(ctx, c, pm, time.Now())
 		if ctx.Err() != nil {
 			return nil
 		}
