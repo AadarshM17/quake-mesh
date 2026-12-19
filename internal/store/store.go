@@ -136,6 +136,25 @@ func (s *Store) Tile(t ingest.Tile) []Record {
 	return out
 }
 
+// InTiles returns the records of every stored tile in tiles, sorted by
+// event id. It visits the tiles the store holds, not the set, so a query
+// over many empty tiles costs no more than the store's size.
+func (s *Store) InTiles(tiles map[ingest.Tile]bool) []Record {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []Record
+	for t, ids := range s.tiles {
+		if !tiles[t] {
+			continue
+		}
+		for id := range ids {
+			out = append(out, s.records[id])
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Event.ID < out[j].Event.ID })
+	return out
+}
+
 // All returns every record, sorted by event id.
 func (s *Store) All() []Record {
 	s.mu.RLock()
