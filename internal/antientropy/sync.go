@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -71,14 +72,22 @@ type Node struct {
 	N     int // replicas per tile
 	Local *store.Store
 
-	mu     sync.Mutex
-	shared map[string]sharedTiles // peer -> tiles both own
-	stats  Stats
+	mu    sync.Mutex
+	stats Stats
+
+	// sharedMu serialises computing shared; a caller that finds the
+	// lists stale computes them for every peer at once while the others
+	// wait, instead of each scanning the ring again.
+	sharedMu sync.Mutex
+	shared   sharedTiles
+	scans    int // ring scans done, for tests
 }
 
+// sharedTiles holds, for one ring membership, the tiles this node shares
+// with each peer.
 type sharedTiles struct {
-	members string // ring members the list was computed for
-	tiles   []ingest.Tile
+	members string                   // ring members the lists were computed for
+	byPeer  map[string][]ingest.Tile // peer -> tiles both own, in AllTiles order
 }
 
 // Stats returns a copy of the counters.
@@ -89,36 +98,30 @@ func (n *Node) Stats() Stats {
 }
 
 // SharedTiles lists, in ingest.AllTiles order, the tiles whose N owners
-// include both this node and peer. The list is cached until the ring's
-// membership changes.
+// include both this node and peer. One scan of every tile's owners fills
+// the lists for all peers; they are cached until the ring's membership
+// changes.
 func (n *Node) SharedTiles(peer string) []ingest.Tile {
 	members := strings.Join(n.Ring.Members(), ",")
-	n.mu.Lock()
-	if c, ok := n.shared[peer]; ok && c.members == members {
-		n.mu.Unlock()
-		return c.tiles
-	}
-	n.mu.Unlock()
-	var tiles []ingest.Tile
-	if peer != n.Self {
+	n.sharedMu.Lock()
+	defer n.sharedMu.Unlock()
+	if n.shared.byPeer == nil || n.shared.members != members {
+		byPeer := map[string][]ingest.Tile{}
 		for _, t := range ingest.AllTiles() {
-			a, b := false, false
-			for _, o := range n.Ring.Owners(string(t), n.N) {
-				a = a || o == n.Self
-				b = b || o == peer
+			owners := n.Ring.Owners(string(t), n.N)
+			if !slices.Contains(owners, n.Self) {
+				continue
 			}
-			if a && b {
-				tiles = append(tiles, t)
+			for _, o := range owners {
+				if o != n.Self {
+					byPeer[o] = append(byPeer[o], t)
+				}
 			}
 		}
+		n.shared = sharedTiles{members: members, byPeer: byPeer}
+		n.scans++
 	}
-	n.mu.Lock()
-	if n.shared == nil {
-		n.shared = map[string]sharedTiles{}
-	}
-	n.shared[peer] = sharedTiles{members: members, tiles: tiles}
-	n.mu.Unlock()
-	return tiles
+	return n.shared.byPeer[peer]
 }
 
 // Tree builds this node's current tree for the tiles it shares with peer.
