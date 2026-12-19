@@ -260,6 +260,53 @@ func TestSharedTilesFollowTheRing(t *testing.T) {
 	}
 }
 
+// Concurrent callers asking for different peers share one scan of the
+// ring, the lists match a per-tile check of the owners, and a membership
+// change triggers exactly one new scan.
+func TestSharedTilesScanRingOncePerMembership(t *testing.T) {
+	rg := ring.New(64, "n1", "n2", "n3", "n4", "n5")
+	n1 := &Node{Self: "n1", Ring: rg, N: 3, Local: store.New()}
+	check := func(peers []string) {
+		t.Helper()
+		var wg sync.WaitGroup
+		got := make([][]ingest.Tile, 4*len(peers))
+		for i := range got {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				got[i] = n1.SharedTiles(peers[i%len(peers)])
+			}(i)
+		}
+		wg.Wait()
+		for i, p := range peers {
+			var want []ingest.Tile
+			for _, tile := range ingest.AllTiles() {
+				o := rg.Owners(string(tile), 3)
+				if contains(o, "n1") && contains(o, p) && p != "n1" {
+					want = append(want, tile)
+				}
+			}
+			if !reflect.DeepEqual(got[i], want) {
+				t.Fatalf("n1 with %s: %d shared tiles, want %d", p, len(got[i]), len(want))
+			}
+		}
+	}
+	scans := func() int {
+		n1.sharedMu.Lock()
+		defer n1.sharedMu.Unlock()
+		return n1.scans
+	}
+	check([]string{"n1", "n2", "n3", "n4", "n5", "n9"})
+	if s := scans(); s != 1 {
+		t.Fatalf("%d ring scans for one membership, want 1", s)
+	}
+	rg.Add("n6")
+	check([]string{"n2", "n3", "n4", "n5", "n6"})
+	if s := scans(); s != 2 {
+		t.Fatalf("%d ring scans after one membership change, want 2", s)
+	}
+}
+
 func contains(xs []string, x string) bool {
 	for _, y := range xs {
 		if y == x {
