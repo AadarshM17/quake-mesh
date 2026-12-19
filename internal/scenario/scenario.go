@@ -12,6 +12,8 @@
 //     The remaining events are written through a coordinator on each side
 //     in turn, so both sides accept different writes. With Crash set, one
 //     seeded node crashes halfway through the split.
+//     With ReadQuorums set, every acknowledged write is then read from
+//     each side at each listed read quorum, before the heal.
 //  3. Heal: the partition ends and the crashed node restarts with an empty
 //     store, no hints and a blank gossip view, as an in-memory process
 //     would.
@@ -60,6 +62,10 @@ type Config struct {
 	RoundEvery int
 	// MaxRounds bounds the convergence phase (default 200).
 	MaxRounds int
+	// ReadQuorums, if set, runs a read probe at the end of the split for
+	// each read quorum listed: every acknowledged write is read once from
+	// each side (see ReadTally for what counts as answered and stale).
+	ReadQuorums []int
 	// Timeline, if set, gets one line per step.
 	Timeline io.Writer
 }
@@ -96,6 +102,8 @@ type Result struct {
 	Lost            int // acknowledged writes a quorum read did not return afterwards
 	UnderReplicated int // acknowledged writes not held by all N owners afterwards
 	FailedLanded    int // failed writes that some owner holds afterwards
+
+	Reads []ReadProbe // one per Config.ReadQuorums entry, measured before the heal
 }
 
 // Run executes one scenario.
@@ -120,6 +128,11 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	}
 	if cfg.Healthy > len(cfg.Events) {
 		return Result{}, fmt.Errorf("scenario: %d healthy writes but only %d events", cfg.Healthy, len(cfg.Events))
+	}
+	for _, r := range cfg.ReadQuorums {
+		if r < 1 || r > cfg.Quorum.N {
+			return Result{}, fmt.Errorf("scenario: read quorum %d outside 1..%d", r, cfg.Quorum.N)
+		}
 	}
 	if len(cfg.Split) > 0 {
 		sum := 0
@@ -273,6 +286,10 @@ func (s *sim) run(ctx context.Context) (Result, error) {
 	}
 	if len(groups) == 0 {
 		s.logf("writes: %d acknowledged, %d failed", s.res.Acked, s.res.Failed)
+	}
+
+	if len(cfg.ReadQuorums) > 0 {
+		s.probeReads(ctx, groups)
 	}
 
 	// 3. Heal.
