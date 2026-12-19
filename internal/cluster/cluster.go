@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/AadarshM17/quake-mesh/internal/antientropy"
 	"github.com/AadarshM17/quake-mesh/internal/api"
 	"github.com/AadarshM17/quake-mesh/internal/replicate"
 	"github.com/AadarshM17/quake-mesh/internal/ring"
@@ -46,7 +47,10 @@ type Node struct {
 	URL   string
 	Store *store.Store
 	Coord *replicate.Coordinator
-	srv   *http.Server
+	// AE serves this node's Merkle trees and runs its syncs with
+	// co-replicas over the cluster's HTTP client.
+	AE  *antientropy.Node
+	srv *http.Server
 }
 
 // Local is a running in-process cluster.
@@ -54,6 +58,7 @@ type Local struct {
 	Nodes  []*Node
 	Ring   *ring.Ring
 	Client *api.Client
+	bg     context.Context
 	stop   context.CancelFunc
 }
 
@@ -84,7 +89,7 @@ func Start(opts Options) (*Local, error) {
 		opts.HandoffInterval = DefaultHandoffInterval
 	}
 	bg, stop := context.WithCancel(context.Background())
-	l := &Local{Ring: ring.New(opts.VNodes, ids...), Client: api.NewClient(hc, nil), stop: stop}
+	l := &Local{Ring: ring.New(opts.VNodes, ids...), Client: api.NewClient(hc, nil), bg: bg, stop: stop}
 	for _, id := range ids {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -101,7 +106,8 @@ func Start(opts Options) (*Local, error) {
 		if !opts.NoReadRepair {
 			n.Coord.Repair = replicate.NewReadRepair()
 		}
-		n.srv = &http.Server{Handler: (&api.Server{Coord: n.Coord}).Handler(), ReadHeaderTimeout: 5 * time.Second}
+		n.AE = &antientropy.Node{Self: id, Ring: l.Ring, N: opts.Config.N, Local: n.Store}
+		n.srv = &http.Server{Handler: (&api.Server{Coord: n.Coord, AE: n.AE}).Handler(), ReadHeaderTimeout: 5 * time.Second}
 		l.Client.SetPeer(id, n.URL)
 		l.Nodes = append(l.Nodes, n)
 		go func() { _ = n.srv.Serve(ln) }()
@@ -110,6 +116,15 @@ func Start(opts Options) (*Local, error) {
 		}
 	}
 	return l, nil
+}
+
+// StartAntiEntropy makes every node sync its Merkle trees with each
+// co-replica every interval until Close. Anti-entropy traffic uses the
+// cluster's HTTP client directly, not Options.WrapTransport.
+func (l *Local) StartAntiEntropy(every time.Duration) {
+	for _, n := range l.Nodes {
+		go n.AE.Run(l.bg, l.Client, every)
+	}
 }
 
 // Node returns the member with the given id, or nil.

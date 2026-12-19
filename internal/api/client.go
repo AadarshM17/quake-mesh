@@ -8,8 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 
+	"github.com/AadarshM17/quake-mesh/internal/antientropy"
 	"github.com/AadarshM17/quake-mesh/internal/ingest"
 	"github.com/AadarshM17/quake-mesh/internal/replicate"
 	"github.com/AadarshM17/quake-mesh/internal/store"
@@ -52,7 +55,10 @@ func (c *Client) addr(node string) (string, error) {
 	return a, nil
 }
 
-var _ replicate.Transport = (*Client)(nil)
+var (
+	_ replicate.Transport = (*Client)(nil)
+	_ antientropy.Peer    = (*Client)(nil)
+)
 
 // PutReplica stores r in node's local store.
 func (c *Client) PutReplica(ctx context.Context, node string, r store.Record) error {
@@ -79,6 +85,54 @@ func (c *Client) GetReplica(ctx context.Context, node, id string) (store.Record,
 		return store.Record{}, false, err
 	}
 	return r, true, nil
+}
+
+// Root fetches node's Merkle tree summary for the tiles it shares with
+// `with` (GET /merkle/{with}).
+func (c *Client) Root(ctx context.Context, node, with string) (antientropy.TreeInfo, error) {
+	base, err := c.addr(node)
+	if err != nil {
+		return antientropy.TreeInfo{}, err
+	}
+	var mr MerkleRoot
+	_, err = c.do(ctx, http.MethodGet, base+"/merkle/"+url.PathEscape(with), nil, &mr)
+	return mr.TreeInfo, err
+}
+
+// Children fetches the child hashes of the tree nodes idx at level.
+func (c *Client) Children(ctx context.Context, node, with string, level int, idx []int) ([][]uint64, error) {
+	base, err := c.addr(node)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Children [][]uint64 `json:"children"`
+	}
+	u := base + "/merkle/" + url.PathEscape(with) + "/children?level=" + strconv.Itoa(level) + "&i=" + joinInts(idx)
+	_, err = c.do(ctx, http.MethodGet, u, nil, &out)
+	return out.Children, err
+}
+
+// Leaves fetches the record digests of the tiles at leaf indexes idx.
+func (c *Client) Leaves(ctx context.Context, node, with string, idx []int) ([]antientropy.TileDigestList, error) {
+	base, err := c.addr(node)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Leaves []antientropy.TileDigestList `json:"leaves"`
+	}
+	u := base + "/merkle/" + url.PathEscape(with) + "/leaves?i=" + joinInts(idx)
+	_, err = c.do(ctx, http.MethodGet, u, nil, &out)
+	return out.Leaves, err
+}
+
+func joinInts(xs []int) string {
+	s := make([]string, len(xs))
+	for i, x := range xs {
+		s[i] = strconv.Itoa(x)
+	}
+	return strings.Join(s, ",")
 }
 
 // WriteEvent asks the node at base to coordinate a quorum write.

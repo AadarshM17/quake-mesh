@@ -11,7 +11,7 @@ comes with its own tests.
 1. Seeded fault-injecting transport (`internal/chaos`). Done.
 2. Hinted handoff for unreachable replicas. Done.
 3. Read repair on quorum reads. Done.
-4. Merkle-tree anti-entropy between replicas.
+4. Merkle-tree anti-entropy between replicas. Done.
 5. LWW merge property tests and a derived-revision replay (labelled as derived).
 6. SWIM-style gossip membership with failure detection.
 7. Ring rebalancing and tile handoff on membership change.

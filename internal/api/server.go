@@ -11,8 +11,10 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
+	"github.com/AadarshM17/quake-mesh/internal/antientropy"
 	"github.com/AadarshM17/quake-mesh/internal/ingest"
 	"github.com/AadarshM17/quake-mesh/internal/replicate"
 	"github.com/AadarshM17/quake-mesh/internal/store"
@@ -24,7 +26,10 @@ const maxBody = 64 << 10
 // Server serves one node.
 type Server struct {
 	Coord *replicate.Coordinator
-	Log   *slog.Logger
+	// AE, if set, serves the Merkle trees co-replicas compare during
+	// anti-entropy.
+	AE  *antientropy.Node
+	Log *slog.Logger
 }
 
 // Status is the body of GET /cluster/status.
@@ -40,6 +45,9 @@ type Status struct {
 	// ReadRepair counts repair writes this node made as a read
 	// coordinator; absent when read repair is off.
 	ReadRepair *replicate.RepairStats `json:"readRepair,omitempty"`
+	// AntiEntropy counts this node's Merkle-tree syncs with co-replicas;
+	// absent when anti-entropy is not set up.
+	AntiEntropy *antientropy.Stats `json:"antiEntropy,omitempty"`
 }
 
 // Handler returns the routing table.
@@ -51,6 +59,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /replica/events/{id}", s.getReplica)
 	mux.HandleFunc("GET /tiles/{tile}/events", s.tileEvents)
 	mux.HandleFunc("GET /cluster/status", s.status)
+	mux.HandleFunc("GET /merkle/{peer}", s.merkleRoot)
+	mux.HandleFunc("GET /merkle/{peer}/children", s.merkleChildren)
+	mux.HandleFunc("GET /merkle/{peer}/leaves", s.merkleLeaves)
 	return mux
 }
 
@@ -153,7 +164,103 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 		rs := s.Coord.Repair.Stats()
 		st.ReadRepair = &rs
 	}
+	if s.AE != nil {
+		as := s.AE.Stats()
+		st.AntiEntropy = &as
+	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+// MerkleRoot is the body of GET /merkle/{peer}: this node's tree over the
+// tiles it shares with peer.
+type MerkleRoot struct {
+	Node string `json:"node"`
+	Peer string `json:"peer"`
+	antientropy.TreeInfo
+}
+
+func (s *Server) merkleRoot(w http.ResponseWriter, r *http.Request) {
+	if s.AE == nil {
+		writeErr(w, http.StatusNotFound, "anti-entropy is off")
+		return
+	}
+	peer := r.PathValue("peer")
+	info, err := s.AE.ServeRoot(peer)
+	if err != nil {
+		s.aeFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, MerkleRoot{Node: s.Coord.Self, Peer: peer, TreeInfo: info})
+}
+
+func (s *Server) merkleChildren(w http.ResponseWriter, r *http.Request) {
+	if s.AE == nil {
+		writeErr(w, http.StatusNotFound, "anti-entropy is off")
+		return
+	}
+	level, err := strconv.Atoi(r.URL.Query().Get("level"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "level must be an integer")
+		return
+	}
+	idx, ok := indexes(w, r)
+	if !ok {
+		return
+	}
+	hashes, err := s.AE.ServeChildren(r.PathValue("peer"), level, idx)
+	if err != nil {
+		s.aeFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"level": level - 1, "children": hashes})
+}
+
+func (s *Server) merkleLeaves(w http.ResponseWriter, r *http.Request) {
+	if s.AE == nil {
+		writeErr(w, http.StatusNotFound, "anti-entropy is off")
+		return
+	}
+	idx, ok := indexes(w, r)
+	if !ok {
+		return
+	}
+	tiles, err := s.AE.ServeLeaves(r.PathValue("peer"), idx)
+	if err != nil {
+		s.aeFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"leaves": tiles})
+}
+
+// indexes parses the comma-separated i query parameter.
+func indexes(w http.ResponseWriter, r *http.Request) ([]int, bool) {
+	raw := r.URL.Query().Get("i")
+	if raw == "" {
+		writeErr(w, http.StatusBadRequest, "i query parameter is required")
+		return nil, false
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]int, len(parts))
+	for k, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "i must be comma-separated integers")
+			return nil, false
+		}
+		out[k] = n
+	}
+	return out, true
+}
+
+func (s *Server) aeFail(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, antientropy.ErrUnknownPeer):
+		writeErr(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, antientropy.ErrBadNode):
+		writeErr(w, http.StatusBadRequest, err.Error())
+	default:
+		writeErr(w, http.StatusInternalServerError, err.Error())
+	}
 }
 
 func (s *Server) fail(w http.ResponseWriter, err error) {
