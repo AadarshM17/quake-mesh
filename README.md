@@ -147,7 +147,9 @@ show up, except 500, which no request from outside can cause.
 ## Results
 
 All numbers below were produced on 2026-12-18 by the commands shown, on an
-Apple M3 Ultra, with the committed 1,000-event extract. Latency numbers are
+Apple M3 Ultra, with the committed 1,000-event extract, except
+[the full January 2024 month](#the-full-january-2024-month), which was run
+on 2026-12-19 on the whole query. Latency numbers are
 loopback HTTP inside one process, so they measure the code path, not a network.
 
 `go run ./cmd/quakectl run` (5 nodes, N=3, W=2, R=2):
@@ -185,6 +187,122 @@ A bug found by the benchmark: the peer client did not drain response bodies,
 so every replica write opened a new TCP connection and the read benchmark ran
 out of local ports. After the fix, `quakectl bench` write p50 went from 1.76 ms
 to 1.03 ms on the same machine. `TestClientReusesConnections` guards it.
+
+### The full January 2024 month
+
+Everything above uses the committed 1,000-event extract. This section runs
+the same commands on the whole month: on 2026-12-19,
+`go run ./cmd/fetchusgs -limit 0 -out data/usgs_2024-01_m2.5.geojson`
+printed `kept 2249 of 2249 events`, the same 2,249 events as the fetch of
+2026-12-18 (the files differ only in their `retrieved` time). The file is
+not committed (see [docs/DATA.md](docs/DATA.md)). All numbers below are from
+the commands shown, run one after another on 2026-12-19 on the same Apple M3
+Ultra with nothing else running; `F=data/usgs_2024-01_m2.5.geojson`.
+
+**Replay and duplicates.** `quakectl run` now also counts duplicates: it
+groups everything written into quakes (records that share any USGS network
+id, directly or through another record, the rule the store folds by). The
+"without id merging" figure is what a store keyed by event id alone would
+hold, one record per distinct id written; the "stored" figure counts, on
+each node, records beyond the first for any quake.
+
+`go run ./cmd/quakectl run -data $F`:
+
+```
+data:    data/usgs_2024-01_m2.5.geojson (2249 events, 0 skipped)
+replay:  2249 quorum writes in 0.332s (6770 writes/s), 0 failed
+copies:  6747 replica copies (3.00 per event)
+dups:    without id merging 2249 records for 2249 quakes, 0 duplicates (0.0%); stored: 0 duplicates in 6747 records on 5 nodes (0.0%)
+verify:  2249/2249 quorum reads returned the replayed revision
+state:   2553 aliases, sha256 d9f8c452f1c8932f
+```
+
+`go run ./cmd/quakectl run -data $F -derived`:
+
+```
+derived: +1642 older single-network versions built from the ids lists (DERIVED, not USGS data)
+replay:  3891 quorum writes in 0.521s (7465 writes/s), 0 failed
+copies:  6747 replica copies (3.00 per event)
+dups:    without id merging 3100 records for 2249 quakes, 851 duplicates (27.5%); stored: 0 duplicates in 6747 records on 5 nodes (0.0%)
+verify:  2249/2249 quorum reads returned the replayed revision
+state:   2553 aliases, sha256 d9f8c452f1c8932f
+```
+
+| replay of the month | records keyed by id alone | quakes | duplicates before id merging | duplicates stored after |
+|---|---|---|---|---|
+| USGS events only | 2,249 | 2,249 | 0 (0.0%) | 0 of 6,747 copies |
+| plus derived single-network versions (`-derived`) | 3,100 | 2,249 | 851 (27.5%) | 0 of 6,747 copies |
+
+- The historical query already returns one feature per quake: no two of the
+  2,249 features share a network id, so on USGS data alone there is nothing
+  to merge. The 2,553 aliases are the extra network ids USGS lists on those
+  features (851 per copy, 3 copies).
+- The duplicates come from the derived replay, which is **derived, not USGS
+  data**: 1,642 single-network versions of the events that list more than
+  one id, as separate network reports would arrive before USGS merges
+  them. 791 of them reuse their event's own id, so keyed by id they would be
+  revisions, not duplicates; the other 851 are new ids for a quake already
+  stored, 27.5% of the 3,100 records. Id merging folds all of them: every
+  node holds one record per quake, and the cluster ends in the same state
+  hash as the plain replay.
+
+**Latency.** `go run ./cmd/quakectl bench -data $F` (5 nodes, N=3, W=2, R=2,
+8 clients, 3 passes over the month):
+
+| operation | ops | failed | ops/s | p50 | p99 | mean |
+|---|---|---|---|---|---|---|
+| quorum write | 6747 | 0 | 7579 | 0.82 ms | 2.38 ms | 0.87 ms |
+| quorum read | 6747 | 0 | 6914 | 1.10 ms | 2.50 ms | 1.15 ms |
+
+**Convergence.** `go run ./cmd/quakectl chaos -data $F --seed 7 --partition 2/3`
+writes 250 events healthy and the other 1,999 during the split (excerpt):
+
+```
+    0.893s  heal, restart n4 with an empty store: 1783 of 2249 written events differ across their owners; roots differ on 7 of 10 pairs
+    1.105s  round 1: roots differ on 6 of 10 pairs
+    1.150s  round 2: roots differ on 3 of 10 pairs
+    1.185s  round 3: roots differ on 0 of 10 pairs
+    1.196s  round 4: every node sees every node alive
+    1.197s  roots match on all 10 pairs after 3 rounds, 0.237s
+    1.355s  verify: 1117 acknowledged writes, 0 lost, 0 under-replicated; 1052 of 1132 failed writes landed anyway
+```
+
+`go run ./cmd/quakectl chaos -data $F -seed 1 -runs 50` (105 s), the same
+with `-crash=false` (110 s) and with `-partition 1/4` (81 s); the per-run
+ranges are read from the per-seed rows each command prints:
+
+| scenario | acknowledged writes per run | events differing at heal | rounds to equal roots | convergence p50 / p99 | all nodes alive in every view after | lost acknowledged writes |
+|---|---|---|---|---|---|---|
+| 2/3 split, one crash | 959 to 1,163 | p50 1,865, max 2,039 | 2 (11 seeds), 3 (35), 4 (2), 5 (2); p50 3, p99 5 | 0.286 s / 0.356 s | p50 3, p99 6 rounds | 0 of 53,009 |
+| 2/3 split, no crash (`-crash=false`) | 1,228 to 1,269 | p50 1,825, max 1,909 | 1 (all 50) | 0.189 s / 0.237 s | p50 2, p99 3 | 0 of 62,546 |
+| 1/4 split, one crash (`-partition 1/4`) | 976 to 1,749 | p50 1,621, max 1,783 | 1 (4), 2 (27), 3 (15), 4 (3), 5 (1); p50 2, p99 5 | 0.260 s / 0.330 s | p50 3, p99 6 | 0 of 60,846 |
+
+Reads during the split, summed over the 50 seeds of each command:
+
+| scenario | R=1 answered | R=1 stale of answered | R=2 answered | R=2 stale |
+|---|---|---|---|---|
+| 2/3 split, one crash | 83.6% | 30.0% | 36.9% | 0 |
+| 2/3 split, no crash | 94.7% | 37.8% | 50.0% | 0 |
+| 1/4 split, one crash | 79.5% | 20.9% | 49.0% | 0 |
+
+- No run lost an acknowledged write and every acknowledged write ended on
+  all 3 owners, over 176,401 acknowledged writes in 150 runs; R=2 never
+  answered with a stale copy, R=1 did for 20.9% to 37.8% of its answers.
+- About 2.2 times the events gave about 2.3 times the divergence at heal
+  (p50 1,865 against 808 for the crash scenario), and the seconds to
+  converge rose by about 80% (p50 0.157 s to 0.286 s): each round moves
+  more records. The rounds did not grow: with a crash, roots matched after
+  a p50 of 3 rounds against 6 on the extract, and every view showed every
+  node alive after a p50 of 3 rounds against 6. The split lasts 1,999
+  writes instead of 750, so more protocol rounds run during it; these runs
+  do not show which part of that changes the gossip timing.
+
+`TestFullMonthRun` and `TestFullMonthChaosSeed7` check these invariants on
+the fetched month (0 failed writes, every read right, 0 duplicates stored,
+the derived duplicates equal to the derived versions minus those that reuse
+an id, the same final state, 0 lost writes) and skip when `data/` does not
+hold it; a CI job fetches the month from USGS and runs them along with the
+`run`, `chaos` and `bench` commands above.
 
 ### Fault injection
 
@@ -972,6 +1090,9 @@ go run ./cmd/quakectl top           # live view of the compose cluster (Ctrl-C t
 go run ./cmd/quakectl replay -wait 60s -count 500   # write events 1-500 of the extract into it
 
 go run ./cmd/fetchusgs              # re-download the extract (network needed)
+go run ./cmd/fetchusgs -limit 0 -out data/usgs_2024-01_m2.5.geojson   # the full month (network needed, not committed)
+go run ./cmd/quakectl run -data data/usgs_2024-01_m2.5.geojson -derived  # replay it, with duplicate counts
+go test -run FullMonth ./cmd/quakectl                                  # full-month checks (skipped without the file)
 scripts/screenshot.sh /path/to/chrome   # re-render docs/quakectl-run.png
 scripts/demo-screenshots.sh [/path/to/chrome]  # re-capture docs/quakectl-top.png and docs/quakectl-chaos.png (Docker needed)
 ```
@@ -984,6 +1105,9 @@ round of `quakectl bench` on every push
 and pull request. A second job builds the Docker image, starts the 5-node
 compose cluster, runs `TestExternalCluster` against it, prints one
 frame of `quakectl top`, and runs `scripts/demo-screenshots.sh --text-only`.
+A third job fetches the full January 2024 month from USGS and runs the
+full-month tests and `quakectl run`, `run -derived`, the seed 7 `chaos`
+scenario and one round of `bench` on it.
 
 ## Limitations
 

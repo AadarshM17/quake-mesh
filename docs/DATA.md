@@ -60,6 +60,23 @@ committed for it. The extract's events run from 2024-01-01 00:03:15 to
 2024-01-16 15:36:40 UTC; the default start is 2024-01-02 00:00 UTC, and
 one simulated hour from there sees 115 distinct events.
 
+## Full month
+
+`go run ./cmd/fetchusgs -limit 0 -out data/usgs_2024-01_m2.5.geojson` keeps
+all events of the query, with the same trimmed properties. It is not
+committed (`data/` is ignored); the full-month tests skip without it and a
+CI job fetches it. Fetched again on 2026-12-19, it held the same 2,249
+events as on 2026-12-18; the two files differ only in `retrieved`. Counted
+from the file:
+
+- 2,249 features: 2,234 `earthquake`, 14 `mining explosion`, 1 `explosion`.
+- Magnitudes from 2.5 to 7.5; origin times from 2024-01-01 00:03:15 to
+  2024-01-31 23:52:27 UTC.
+- 791 features list more than one network id; no two features share one.
+- The events fall in 869 distinct 1-degree tiles.
+
+Results on it are in the README under "The full January 2024 month".
+
 ## Re-fetching
 
 ```sh
