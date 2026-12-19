@@ -5,6 +5,7 @@
 //	quakectl chaos [flags]   run seeded partition, heal and crash scenarios
 //	quakectl poll  [flags]   poll the live USGS feed, each node keeping its primary tiles
 //	quakectl load  [flags]   count feed requests and events transferred per polling strategy
+//	quakectl serve [flags]   run one node of a multi-process cluster
 package main
 
 import (
@@ -43,6 +44,8 @@ func dispatch(args []string, out io.Writer) error {
 	case "load":
 		_, err := loadCmd(args[1:], out)
 		return err
+	case "serve":
+		return serveCmd(args[1:], out)
 	case "help", "-h", "--help":
 		usage(out)
 		return nil
@@ -62,5 +65,6 @@ commands:
   poll    poll the live USGS feed; each node keeps the events in its primary tiles
   load    count requests per hour and events transferred: independent pollers
           against tile-filtered and feed-owned polling of a recorded feed
+  serve   run one node: -id n1 -addr :7001 -peers n1=http://n1:7001,n2=...
 `)
 }

@@ -54,3 +54,32 @@ jobs:
 
       - name: benchmark (one round)
         run: go run ./cmd/quakectl bench -rounds 1
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: build the image
+        run: docker compose build
+
+      - name: start the 5-node cluster
+        run: docker compose up -d
+
+      - name: write and read through the cluster
+        env:
+          QUAKEMESH_CLUSTER: http://localhost:7001,http://localhost:7002,http://localhost:7003,http://localhost:7004,http://localhost:7005
+        run: go test -count=1 -run TestExternalCluster -v ./cmd/quakectl
+
+      - name: node logs
+        if: always()
+        run: docker compose logs
+
+      - name: stop the cluster
+        if: always()
+        run: docker compose down
