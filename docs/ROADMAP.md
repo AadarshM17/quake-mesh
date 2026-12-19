@@ -21,7 +21,7 @@ comes with its own tests.
 10. Live USGS feed polling with If-Modified-Since and backoff. Done.
 11. Upstream load: tile-owned polling against independent pollers. Done.
 12. `GET /query?bbox=&minmag=` and `/metrics`. Done.
-13. OpenAPI 3 spec and a contract test.
+13. OpenAPI 3 spec and a contract test. Done.
 14. `quakectl serve`, Dockerfile and a 5-node docker compose cluster.
 15. `quakectl status` and `quakectl top`.
 16. Screenshots of `quakectl top` and the chaos timeline.
