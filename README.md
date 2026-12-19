@@ -7,10 +7,12 @@ answer reads with a read quorum.
 
 This is the foundation of the project plus a seeded fault injector, hinted
 handoff, read repair, Merkle-tree anti-entropy, property tests of the
-store merge, SWIM-style gossip membership with failure detection, and ring
-rebalancing with tile handoff when members join or leave. The `quakectl
-chaos` scenarios described in [docs/DESIGN.md](docs/DESIGN.md) are not built yet;
-[docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
+store merge, SWIM-style gossip membership with failure detection, ring
+rebalancing with tile handoff when members join or leave, and `quakectl
+chaos`, which runs seeded partition, heal and crash scenarios and measures
+convergence and lost writes. Later items, such as stale-read rates and a
+multi-process deployment, are listed in order in
+[docs/ROADMAP.md](docs/ROADMAP.md).
 
 ![Real output of quakectl run and quakectl bench](docs/quakectl-run.png)
 
@@ -86,9 +88,10 @@ flowchart LR
 | `internal/api` | Node HTTP routes and the client nodes use to call each other |
 | `internal/cluster` | Start N nodes in one process, each on its own loopback port |
 | `internal/replay` | Feed events in origin-time order through each tile's primary |
-| `internal/chaos` | Seeded fault-injecting `Transport` for replica and gossip messages: drop, delay, reorder, partition, crash and restart |
+| `internal/chaos` | Seeded fault-injecting `Transport` for replica, gossip and anti-entropy messages: drop, delay, reorder, partition, crash and restart |
+| `internal/scenario` | Seeded split, divergent writes, crash, heal and round-by-round convergence on an HTTP cluster; measures divergence, rounds to equal Merkle roots and lost acknowledged writes |
 | `internal/stats` | Nearest-rank percentiles for the measurements |
-| `cmd/quakectl` | `run` (replay and verify) and `bench` (latency) |
+| `cmd/quakectl` | `run` (replay and verify), `bench` (latency) and `chaos` (partition, heal and crash scenarios) |
 
 Node API:
 
@@ -446,6 +449,97 @@ owners) and dropped 538 from the nodes that lost those tiles; n3 leaving
 then sent 990 and dropped 0. An old owner that had lost every record does
 not stop the new owner from getting them, and a refused send drops nothing.
 
+### Chaos scenarios: partition, heal and crash
+
+`quakectl chaos` answers the project's main question with the pieces above.
+Each run starts a 5-node HTTP cluster (N=3, W=2, R=2) behind one seeded
+chaos net that carries replica, gossip and anti-entropy traffic, and writes
+the 1,000-event extract one event at a time:
+
+1. 250 writes through a seeded coordinator while healthy.
+2. A seeded split into groups of the `-partition` sizes (default `2/3`).
+   The other 750 events are written through a coordinator on each side in
+   turn, so both sides accept different writes. With `-crash` (default on)
+   a seeded node crashes halfway through.
+3. The heal: the partition ends and the crashed node restarts with an empty
+   store, no hints and a blank gossip view, as an in-memory process would.
+4. Protocol rounds until every pair of nodes has equal Merkle roots over the
+   tiles they share. In a round every live node runs one gossip tick (in id
+   order), hands over its pending hints, then syncs its trees with one
+   co-replica: the next in a seeded rotation that its gossip view does not
+   hold dead. Rounds also run every 50 writes, so the views see the split.
+5. A quorum read of every acknowledged write, and a check that each of its
+   3 owners holds it.
+
+Background loops are off and the scenario drives every step, so a seed
+repeats its numbers: two runs of each of seeds 1 to 50 gave the same
+groups, crashed node, acknowledged writes, divergence and rounds.
+Convergence time is the time spent inside the rounds after the heal, run
+back to back; it is protocol work on loopback, not waiting between rounds.
+
+`go run ./cmd/quakectl chaos --seed 7 --partition 2/3` (times are from one
+run on the same machine and move a little between runs; the counts do not):
+
+```
+seed 7 timeline:
+    0.077s  healthy: 250 writes, 250 acknowledged
+    0.077s  split {n4,n5} | {n1,n2,n3}
+    0.154s  crash n4
+    0.222s  divergent writes on {n4,n5}: 70 acknowledged, 305 failed
+    0.222s  divergent writes on {n1,n2,n3}: 244 acknowledged, 131 failed
+    0.232s  heal, restart n4 with an empty store: 709 of 1000 written events differ across their owners; roots differ on 7 of 10 pairs
+    0.321s  round 1: roots differ on 6 of 10 pairs
+    0.345s  round 2: roots differ on 5 of 10 pairs
+    0.369s  round 3: roots differ on 4 of 10 pairs
+    0.388s  round 4: roots differ on 4 of 10 pairs
+    0.419s  round 5: roots differ on 6 of 10 pairs
+    0.435s  round 6: every node sees every node alive
+    0.449s  round 6: roots differ on 3 of 10 pairs
+    0.475s  round 7: roots differ on 0 of 10 pairs
+    0.475s  roots match on all 10 pairs after 7 rounds, 0.146s
+    0.559s  verify: 564 acknowledged writes, 0 lost, 0 under-replicated; 410 of 436 failed writes landed anyway
+```
+
+Pairs can go from equal back to different (round 5): n4 and n5, both cut
+off from the majority's writes, start out agreeing on the shared tiles they
+both lack, and stop agreeing once one of them catches up.
+
+`go run ./cmd/quakectl chaos -seed 1 -runs 50` on the same machine (58 s for
+the 50 seeds), and the same with `-crash=false` and with `-partition 1/4`:
+
+| scenario | acknowledged writes per run | events differing at heal | rounds to equal roots | convergence p50 / p99 | all nodes alive in every view after | lost acknowledged writes |
+|---|---|---|---|---|---|---|
+| 2/3 split, one crash | 532 to 595 | p50 808, max 880 | 5 (1 seed), 6 (28), 7 (21); p50 6, p99 7 | 0.157 s / 0.179 s | 6 rounds (36 seeds), 7 (14) | 0 of 27,760 |
+| 2/3 split, no crash (`-crash=false`) | 597 to 643 | p50 676, max 713 | 1 (all 50) | 0.070 s / 0.086 s | 6 (34), 7 (13), 8 (1), 10 (2) | 0 of 31,129 |
+| 1/4 split, one crash (`-partition 1/4`) | 549 to 812 | p50 703, max 771 | 2 to 7; p50 6, p99 7 | 0.146 s / 0.174 s | 3 to 8; p50 6, p99 8 | 0 of 30,778 |
+
+- No run lost an acknowledged write, and after convergence every
+  acknowledged write was on all 3 of its owners. With W=2 an acknowledged
+  write is on two nodes, so one crash, even one that wipes the store,
+  leaves a copy.
+- A split without a crash heals in one round, by hinted handoff alone:
+  every put the partition refused left a hint on its coordinator, and the
+  first round delivers them. Anti-entropy then finds nothing to move.
+- With an empty restart, hints cannot help with the records the crashed
+  node held before it went down, so anti-entropy has to refill it. The
+  other nodes only sync with a peer their gossip view holds alive, so
+  convergence waits for gossip: in the crash runs it took 5 to 7 rounds,
+  about as long as it took every view to show every node alive again (6 or
+  7 rounds; a node probes one member it holds dead every 5 rounds).
+- Most writes on the 2-node side fail (W=2 needs both minority nodes to be
+  owners), but they are not undone: a failed write stays on the owners that
+  took it, its hints are delivered after the heal, and it ends up on all
+  its owners (410 of 436 failed writes in the seed 7 run; the other 26 had
+  reached only n4, as a copy or as a hint it held, and the crash wiped
+  them). Without a crash every failed write landed (asserted for seed 7).
+
+`internal/scenario` tests seed 7 exactly (the numbers above and a second
+identical run), seeds 1 to 5 against the measured bounds (at most 7 rounds
+to equal roots and to rejoin), the partition-only and crash-only cases,
+and the config errors. `TestChaosFiftySeedsLoseNothing` in `cmd/quakectl`
+runs all 50 seeds; it takes about a minute, so it is skipped under `-race`
+and with `-short`, and CI runs it in its own step.
+
 ## How to run
 
 Needs Go 1.22 or newer. No other dependencies.
@@ -456,15 +550,18 @@ go run ./cmd/quakectl run           # replay the extract into 5 nodes and verify
 go run ./cmd/quakectl bench         # latency and throughput
 go run ./cmd/quakectl run -derived  # also replay derived older versions
 go run ./cmd/quakectl run -nodes 7 -n 3 -w 1 -r 1   # other cluster shapes
+go run ./cmd/quakectl chaos --seed 7 --partition 2/3  # one scenario with its timeline
+go run ./cmd/quakectl chaos -seed 1 -runs 50          # 50 seeds, p50/p99 and lost writes
 
 go run ./cmd/fetchusgs              # re-download the extract (network needed)
 scripts/screenshot.sh /path/to/chrome   # re-render docs/quakectl-run.png
 ```
 
 CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
-20 seconds of fuzzing on the GeoJSON parser, `quakectl run` with and without
-`-derived` and one round of
-`quakectl bench` on every push and pull request.
+the 50-seed chaos test without `-race`, 20 seconds of fuzzing on the
+GeoJSON parser, `quakectl run` with and without `-derived`, the seed 7
+`quakectl chaos` scenario and one round of `quakectl bench` on every push
+and pull request.
 
 ## Limitations
 
@@ -476,9 +573,8 @@ CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
   refused at the bound, leaves the replica stale until something rewrites it
   or reads it. Read repair only heals keys that are read; anti-entropy heals
   the rest on its next round.
-- Anti-entropy traffic goes over the cluster's HTTP client directly, not
-  through `Options.WrapTransport`, so the chaos transport does not drop or
-  partition it yet. Trees are rebuilt from the store on every request (O(records
+- Anti-entropy traffic goes through the chaos net only when
+  `Options.WrapAntiEntropy` is set (`quakectl chaos` sets it). Trees are rebuilt from the store on every request (O(records
   + tiles)), not maintained incrementally, and the hash compares only `(id,
   updated, origin)`, so two copies that differ only in their alias lists look
   equal. The walk down the tree reads a fresh tree per request, so writes
@@ -502,6 +598,15 @@ CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
   message carries the whole member list, which is fine for 5 nodes but not
   for hundreds. The detection bounds above are measured for 5 nodes with
   the default settings, not derived.
+- The chaos scenarios keep the ring fixed: gossip marks the other side of
+  a split dead, but nothing rebalances on it, so every write still targets
+  the original owners. They inject partitions and one crash only, no
+  message drops or delays; each write is sent once and not retried; the
+  crashed node restarts exactly at the heal; and the hints other
+  coordinators hold for it survive its restart. Convergence seconds are
+  for rounds run back to back in one process, so they say how much work
+  convergence takes, not how long it would take with a real gossip
+  interval; the round counts are the portable number.
 - Reads need the tile. If USGS moves an event across a tile boundary in a
   revision, the old copy stays on the old tile's replicas.
 - Id-alias merging only happens on nodes that hold both records, so two

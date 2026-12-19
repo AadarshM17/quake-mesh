@@ -16,7 +16,7 @@ comes with its own tests.
 6. SWIM-style gossip membership with failure detection. Done.
 7. Ring rebalancing and tile handoff on membership change. Done.
 8. `quakectl chaos`: partition, heal and crash scenarios; convergence p50/p99
-   over 50 seeds; lost acknowledged writes.
+   over 50 seeds; lost acknowledged writes. Done.
 9. Stale-read rate and read availability by quorum setting during a split.
 10. Live USGS feed polling with If-Modified-Since and backoff.
 11. Upstream load: tile-owned polling against independent pollers.
