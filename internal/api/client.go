@@ -169,8 +169,17 @@ func (c *Client) WriteEvent(ctx context.Context, base string, ev ingest.Event) (
 // ReadEvent asks the node at base to coordinate a quorum read. A missing
 // event returns Found=false and no error.
 func (c *Client) ReadEvent(ctx context.Context, base string, tile ingest.Tile, id string) (replicate.ReadResult, error) {
+	return c.ReadEventQuorum(ctx, base, tile, id, 0)
+}
+
+// ReadEventQuorum is ReadEvent with a read quorum of r replies for this
+// request (the r query parameter); r = 0 uses the node's configured R.
+func (c *Client) ReadEventQuorum(ctx context.Context, base string, tile ingest.Tile, id string, r int) (replicate.ReadResult, error) {
 	var res replicate.ReadResult
 	u := base + "/events/" + url.PathEscape(id) + "?tile=" + url.QueryEscape(string(tile))
+	if r != 0 {
+		u += "&r=" + strconv.Itoa(r)
+	}
 	code, err := c.do(ctx, http.MethodGet, u, nil, &res)
 	if code == http.StatusNotFound {
 		return res, nil

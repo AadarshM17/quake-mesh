@@ -27,6 +27,11 @@ type chaosSummary struct {
 	Lost                     int
 	UnderReplicated          int
 	NotConverged             int
+	// Reads sums the read probes of every run, by read quorum; each probe's
+	// Sides are in the order of the partition groups.
+	Reads []scenario.ReadProbe
+	// SideNames labels the partition groups in the reads table.
+	SideNames []string
 }
 
 // chaosCmd runs seeded partition, heal and crash scenarios. With one run it
@@ -47,6 +52,7 @@ func chaosCmd(args []string, out io.Writer) (*chaosSummary, error) {
 	healthy := fs.Int("healthy", 250, "events written before the split")
 	every := fs.Int("every", 50, "writes between protocol rounds while writing")
 	maxRounds := fs.Int("max-rounds", 200, "give up converging after this many rounds")
+	reads := fs.String("reads", "1,2", `read quorums to probe at the end of the split, e.g. 1,2; "none" to skip`)
 	timeline := fs.Bool("timeline", false, "print the timeline of every run (always on for a single run)")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -62,6 +68,10 @@ func chaosCmd(args []string, out io.Writer) (*chaosSummary, error) {
 	if err := q.Validate(); err != nil {
 		return nil, err
 	}
+	readQuorums, err := parseQuorums(*reads, q.N)
+	if err != nil {
+		return nil, err
+	}
 	evs, _, err := replay.Load(*data)
 	if err != nil {
 		return nil, err
@@ -73,7 +83,7 @@ func chaosCmd(args []string, out io.Writer) (*chaosSummary, error) {
 	ctx := context.Background()
 	for i := 0; i < *runs; i++ {
 		cfg := scenario.Config{Seed: *seed + int64(i), Nodes: *nodes, Split: split, Crash: *crash, Quorum: q,
-			Events: evs, Healthy: *healthy, RoundEvery: *every, MaxRounds: *maxRounds}
+			Events: evs, Healthy: *healthy, RoundEvery: *every, MaxRounds: *maxRounds, ReadQuorums: readQuorums}
 		if *runs == 1 || *timeline {
 			fmt.Fprintf(out, "\nseed %d timeline:\n", cfg.Seed)
 			cfg.Timeline = out
@@ -85,6 +95,7 @@ func chaosCmd(args []string, out io.Writer) (*chaosSummary, error) {
 		sum.Runs = append(sum.Runs, res)
 	}
 	sum.summarise()
+	sum.SideNames = sideNames(split, *nodes, sum.Runs)
 	sum.print(out)
 	if sum.Lost > 0 || sum.UnderReplicated > 0 || sum.NotConverged > 0 {
 		return sum, fmt.Errorf("%d lost acknowledged writes, %d under-replicated, %d runs not converged",
@@ -97,6 +108,15 @@ func (s *chaosSummary) summarise() {
 	var conv []time.Duration
 	var rounds, rejoin, div []int
 	for _, r := range s.Runs {
+		for i, p := range r.Reads {
+			if i == len(s.Reads) {
+				s.Reads = append(s.Reads, scenario.ReadProbe{R: p.R, Sides: make([]scenario.ReadTally, len(p.Sides))})
+			}
+			for g, t := range p.Sides {
+				s.Reads[i].Sides[g].Merge(t)
+			}
+			s.Reads[i].All.Merge(p.All)
+		}
 		s.Acked += r.Acked
 		s.Lost += r.Lost
 		s.UnderReplicated += r.UnderReplicated
@@ -150,4 +170,70 @@ func (s *chaosSummary) print(out io.Writer) {
 	fmt.Fprintf(out, "divergence at heal: p50 %d, max %d events whose owners differ\n", s.DivergentP50, s.DivergentMax)
 	fmt.Fprintf(out, "lost acknowledged writes: %d of %d (under-replicated: %d, not converged: %d runs)\n",
 		s.Lost, s.Acked, s.UnderReplicated, s.NotConverged)
+	s.printReads(out)
+}
+
+// printReads prints the read probe: per read quorum and side, the share of
+// GETs answered and the share of answers that were stale.
+func (s *chaosSummary) printReads(out io.Writer) {
+	if len(s.Reads) == 0 {
+		return
+	}
+	fmt.Fprintf(out, "\nreads during the split (every acknowledged write read once from each side, before the heal; stale = older than the acknowledged write or not found):\n")
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', tabwriter.AlignRight)
+	fmt.Fprintln(tw, "R\tside\tGETs\tanswered\tanswered %\tstale\tstale % of answered\t")
+	row := func(r int, side string, t scenario.ReadTally) {
+		fmt.Fprintf(tw, "%d\t%s\t%d\t%d\t%s\t%d\t%s\t\n", r, side, t.GETs, t.Answered, pct(t.Answered, t.GETs), t.Stale, pct(t.Stale, t.Answered))
+	}
+	for _, p := range s.Reads {
+		for g, t := range p.Sides {
+			row(p.R, s.SideNames[g], t)
+		}
+		if len(p.Sides) > 1 {
+			row(p.R, "all", p.All)
+		}
+	}
+	tw.Flush()
+}
+
+func pct(a, b int) string {
+	if b == 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.1f", 100*float64(a)/float64(b))
+}
+
+// sideNames labels the partition groups: their size, plus their members
+// when there is a single run.
+func sideNames(split []int, nodes int, runs []scenario.Result) []string {
+	if len(split) == 0 {
+		split = []int{nodes}
+	}
+	names := make([]string, len(split))
+	for g, k := range split {
+		names[g] = fmt.Sprintf("%d nodes", k)
+		if k == 1 {
+			names[g] = "1 node"
+		}
+		if len(runs) == 1 && g < len(runs[0].Groups) {
+			names[g] += " {" + strings.Join(runs[0].Groups[g].Nodes, ",") + "}"
+		}
+	}
+	return names
+}
+
+// parseQuorums reads a list of read quorums such as "1,2".
+func parseQuorums(s string, n int) ([]int, error) {
+	if s == "" || s == "none" {
+		return nil, nil
+	}
+	var out []int
+	for _, p := range strings.Split(s, ",") {
+		var r int
+		if _, err := fmt.Sscanf(p, "%d", &r); err != nil || fmt.Sprint(r) != p || r < 1 || r > n {
+			return nil, fmt.Errorf("bad -reads %q: want read quorums from 1 to N=%d, e.g. 1,2", s, n)
+		}
+		out = append(out, r)
+	}
+	return out, nil
 }

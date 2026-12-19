@@ -9,6 +9,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -116,7 +117,16 @@ func (s *Server) getEvent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "tile query parameter is required")
 		return
 	}
-	res, err := s.Coord.Read(r.Context(), tile, r.PathValue("id"))
+	rq := 0
+	if v := r.URL.Query().Get("r"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > s.Coord.Config.N {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("r must be a read quorum from 1 to %d", s.Coord.Config.N))
+			return
+		}
+		rq = n
+	}
+	res, err := s.Coord.ReadQuorum(r.Context(), tile, r.PathValue("id"), rq)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -331,6 +341,10 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, replicate.ErrQuorum) {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	if errors.Is(err, replicate.ErrBadQuorum) {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeErr(w, http.StatusInternalServerError, err.Error())

@@ -10,7 +10,8 @@ handoff, read repair, Merkle-tree anti-entropy, property tests of the
 store merge, SWIM-style gossip membership with failure detection, ring
 rebalancing with tile handoff when members join or leave, and `quakectl
 chaos`, which runs seeded partition, heal and crash scenarios and measures
-convergence and lost writes. Later items, such as stale-read rates and a
+convergence, lost writes, and read availability and stale reads at R=1
+against R=2 during the split. Later items, such as live USGS polling and a
 multi-process deployment, are listed in order in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -98,7 +99,7 @@ Node API:
 | Route | What it does |
 |---|---|
 | `PUT /events/{id}` | Client write. The receiving node computes the tile and coordinates a quorum write. 503 if fewer than W replicas acknowledge. |
-| `GET /events/{id}?tile=T` | Quorum read. `tile` is required because placement is by tile. 404 if no replica has it. |
+| `GET /events/{id}?tile=T` | Quorum read. `tile` is required because placement is by tile. 404 if no replica has it. An optional `r` (1 to N) sets the read quorum of this request; 503 if fewer replicas answer. |
 | `PUT /replica/events/{id}` | Store a record in this node only (called by coordinators). |
 | `GET /replica/events/{id}` | Read this node's local copy. |
 | `GET /tiles/{tile}/events` | This node's local records for one tile. |
@@ -460,7 +461,10 @@ the 1,000-event extract one event at a time:
 2. A seeded split into groups of the `-partition` sizes (default `2/3`).
    The other 750 events are written through a coordinator on each side in
    turn, so both sides accept different writes. With `-crash` (default on)
-   a seeded node crashes halfway through.
+   a seeded node crashes halfway through. At the end of the split, still
+   partitioned, a read probe (`-reads 1,2` by default) reads every
+   acknowledged write once from each side at each read quorum (see
+   [Stale reads and read availability](#stale-reads-and-read-availability-by-read-quorum)).
 3. The heal: the partition ends and the crashed node restarts with an empty
    store, no hints and a blank gossip view, as an in-memory process would.
 4. Protocol rounds until every pair of nodes has equal Merkle roots over the
@@ -482,22 +486,26 @@ run on the same machine and move a little between runs; the counts do not):
 
 ```
 seed 7 timeline:
-    0.077s  healthy: 250 writes, 250 acknowledged
-    0.077s  split {n4,n5} | {n1,n2,n3}
-    0.154s  crash n4
-    0.222s  divergent writes on {n4,n5}: 70 acknowledged, 305 failed
-    0.222s  divergent writes on {n1,n2,n3}: 244 acknowledged, 131 failed
-    0.232s  heal, restart n4 with an empty store: 709 of 1000 written events differ across their owners; roots differ on 7 of 10 pairs
-    0.321s  round 1: roots differ on 6 of 10 pairs
-    0.345s  round 2: roots differ on 5 of 10 pairs
-    0.369s  round 3: roots differ on 4 of 10 pairs
-    0.388s  round 4: roots differ on 4 of 10 pairs
-    0.419s  round 5: roots differ on 6 of 10 pairs
-    0.435s  round 6: every node sees every node alive
-    0.449s  round 6: roots differ on 3 of 10 pairs
-    0.475s  round 7: roots differ on 0 of 10 pairs
-    0.475s  roots match on all 10 pairs after 7 rounds, 0.146s
-    0.559s  verify: 564 acknowledged writes, 0 lost, 0 under-replicated; 410 of 436 failed writes landed anyway
+    0.078s  healthy: 250 writes, 250 acknowledged
+    0.078s  split {n4,n5} | {n1,n2,n3}
+    0.155s  crash n4
+    0.218s  divergent writes on {n4,n5}: 70 acknowledged, 305 failed
+    0.218s  divergent writes on {n1,n2,n3}: 244 acknowledged, 131 failed
+    0.311s  reads at R=1 from {n4,n5}: 381 of 564 GETs answered, 124 of them stale
+    0.311s  reads at R=1 from {n1,n2,n3}: 564 of 564 GETs answered, 70 of them stale
+    0.410s  reads at R=2 from {n4,n5}: 0 of 564 GETs answered, 0 of them stale
+    0.410s  reads at R=2 from {n1,n2,n3}: 425 of 564 GETs answered, 0 of them stale
+    0.422s  heal, restart n4 with an empty store: 709 of 1000 written events differ across their owners; roots differ on 7 of 10 pairs
+    0.518s  round 1: roots differ on 6 of 10 pairs
+    0.544s  round 2: roots differ on 5 of 10 pairs
+    0.568s  round 3: roots differ on 4 of 10 pairs
+    0.590s  round 4: roots differ on 4 of 10 pairs
+    0.624s  round 5: roots differ on 6 of 10 pairs
+    0.643s  round 6: every node sees every node alive
+    0.656s  round 6: roots differ on 3 of 10 pairs
+    0.683s  round 7: roots differ on 0 of 10 pairs
+    0.683s  roots match on all 10 pairs after 7 rounds, 0.166s
+    0.777s  verify: 564 acknowledged writes, 0 lost, 0 under-replicated; 410 of 436 failed writes landed anyway
 ```
 
 Pairs can go from equal back to different (round 5): n4 and n5, both cut
@@ -505,7 +513,7 @@ off from the majority's writes, start out agreeing on the shared tiles they
 both lack, and stop agreeing once one of them catches up.
 
 `go run ./cmd/quakectl chaos -seed 1 -runs 50` on the same machine (58 s for
-the 50 seeds), and the same with `-crash=false` and with `-partition 1/4`:
+the 50 seeds before the read probe was added, 64 s with it), and the same with `-crash=false` and with `-partition 1/4`:
 
 | scenario | acknowledged writes per run | events differing at heal | rounds to equal roots | convergence p50 / p99 | all nodes alive in every view after | lost acknowledged writes |
 |---|---|---|---|---|---|---|
@@ -533,11 +541,68 @@ the 50 seeds), and the same with `-crash=false` and with `-partition 1/4`:
   reached only n4, as a copy or as a hint it held, and the crash wiped
   them). Without a crash every failed write landed (asserted for seed 7).
 
+#### Stale reads and read availability by read quorum
+
+The read probe sends `GET /events/{id}?tile=T&r=R` through the HTTP API for
+every acknowledged write, from each side of the split, cycling through the
+side's live nodes as coordinators. The `r` parameter sets the read quorum
+of that one request, so both settings are measured on the same cluster state
+(read repair is off and the probe writes nothing, so the scenario's other
+numbers do not change; a test checks that). A GET is answered when R owners
+replied; an answer is stale when it is older than the acknowledged write or
+says not found. Each event in the extract is written once, so in practice
+every stale answer is a not found: no answer in the 100 runs of 2/3 with and
+without a crash returned an older version.
+
+Seed 7 (the timeline above), as `quakectl chaos` prints it:
+
+```
+  R                side  GETs  answered  answered %  stale  stale % of answered
+  1     2 nodes {n4,n5}   564       381        67.6    124                 32.5
+  1  3 nodes {n1,n2,n3}   564       564       100.0     70                 12.4
+  1                 all  1128       945        83.8    194                 20.5
+  2     2 nodes {n4,n5}   564         0         0.0      0                    -
+  2  3 nodes {n1,n2,n3}   564       425        75.4      0                  0.0
+  2                 all  1128       425        37.7      0                  0.0
+```
+
+Summed over seeds 1 to 50 (the same three runs as the table above):
+
+| scenario | R | 2-node (or 1-node) side: answered, stale of answered | 3-node (or 4-node) side: answered, stale of answered | all GETs: answered, stale of answered |
+|---|---|---|---|---|
+| 2/3 split, one crash | 1 | 77.0 %, 32.4 % | 92.4 %, 12.9 % | 84.7 %, 21.8 % |
+| | 2 | 21.2 %, 0 % | 49.3 %, 0 % | 35.3 %, 0 % |
+| 2/3 split, no crash | 1 | 89.5 %, 40.4 % | 100 %, 17.7 % | 94.8 %, 28.4 % |
+| | 2 | 28.9 %, 0 % | 71.1 %, 0 % | 50.0 %, 0 % |
+| 1/4 split, one crash | 1 | 54.1 %, 54.9 % | 100 %, 0 % | 80.1 %, 16.0 % |
+| | 2 | 0 %, - | 82.9 %, 0 % | 47.0 %, 0 % |
+
+- R=2 never returned a stale answer: with W=2 and R=2 out of N=3, any two
+  replies overlap the two that acknowledged the write. The price is
+  availability: a GET is answered only on a side holding two of the tile's
+  three owners. Without a crash exactly one side holds two owners of every
+  tile, so exactly half of all GETs were answered.
+- R=1 answered 80 to 95 % of GETs, but 16 to 28 % of the answers were
+  stale: a coordinator that owns the tile answers from its own copy, which
+  misses the writes the other side acknowledged, and a non-owner answers
+  from whichever reachable owner replies first.
+- The majority side is not immune at R=1: an owner there misses writes the
+  minority acknowledged (12.9 % and 17.7 % stale). With a 1/4 split the lone
+  node can never reach W=2, so the 4-node side holds every acknowledged
+  write and none of its answers were stale.
+- A side whose only live node crashed sends no GETs: in the 1/4 runs where
+  the single node was the crashed one, the 1-node side has no row, which is
+  why it counts 23,470 GETs against 30,778 on the other side.
+- R=1 also misses GETs: a coordinator that does not own the tile needs an
+  owner on its side to answer.
+
 `internal/scenario` tests seed 7 exactly (the numbers above and a second
-identical run), seeds 1 to 5 against the measured bounds (at most 7 rounds
-to equal roots and to rejoin), the partition-only and crash-only cases,
-and the config errors. `TestChaosFiftySeedsLoseNothing` in `cmd/quakectl`
-runs all 50 seeds; it takes about a minute, so it is skipped under `-race`
+identical run), seed 7's read probe exactly (and that the probe changes
+nothing else), the read counting on a hand-built case, seeds 1 to 5 against
+the measured bounds (at most 7 rounds to equal roots and to rejoin), the
+partition-only and crash-only cases, and the config errors. `TestChaosFiftySeedsLoseNothing` in `cmd/quakectl`
+runs all 50 seeds and checks that R=2 gave no stale answer while R=1 gave
+some and answered more; it takes about a minute, so it is skipped under `-race`
 and with `-short`, and CI runs it in its own step.
 
 ## How to run
@@ -606,7 +671,10 @@ and pull request.
   coordinators hold for it survive its restart. Convergence seconds are
   for rounds run back to back in one process, so they say how much work
   convergence takes, not how long it would take with a real gossip
-  interval; the round counts are the portable number.
+  interval; the round counts are the portable number. The read probe runs
+  once, at the end of the split, with every write finished; it says nothing
+  about reads racing writes, and since each event is written once its stale
+  answers are not-founds, not older revisions.
 - Reads need the tile. If USGS moves an event across a tile boundary in a
   revision, the old copy stays on the old tile's replicas.
 - Id-alias merging only happens on nodes that hold both records, so two
