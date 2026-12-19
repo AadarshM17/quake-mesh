@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/AadarshM17/quake-mesh/internal/antientropy"
+	"github.com/AadarshM17/quake-mesh/internal/gossip"
 	"github.com/AadarshM17/quake-mesh/internal/ingest"
 	"github.com/AadarshM17/quake-mesh/internal/replicate"
 	"github.com/AadarshM17/quake-mesh/internal/store"
@@ -58,7 +59,30 @@ func (c *Client) addr(node string) (string, error) {
 var (
 	_ replicate.Transport = (*Client)(nil)
 	_ antientropy.Peer    = (*Client)(nil)
+	_ gossip.Transport    = (*Client)(nil)
 )
+
+// Ping sends a gossip ping to node (POST /gossip/ping) and returns its ack.
+func (c *Client) Ping(ctx context.Context, node string, m gossip.Message) (gossip.Message, error) {
+	base, err := c.addr(node)
+	if err != nil {
+		return gossip.Message{}, err
+	}
+	var ack gossip.Message
+	_, err = c.do(ctx, http.MethodPost, base+"/gossip/ping", m, &ack)
+	return ack, err
+}
+
+// PingReq asks via to ping target (POST /gossip/ping-req?target=).
+func (c *Client) PingReq(ctx context.Context, via, target string, m gossip.Message) (gossip.Message, error) {
+	base, err := c.addr(via)
+	if err != nil {
+		return gossip.Message{}, err
+	}
+	var ack gossip.Message
+	_, err = c.do(ctx, http.MethodPost, base+"/gossip/ping-req?target="+url.QueryEscape(target), m, &ack)
+	return ack, err
+}
 
 // PutReplica stores r in node's local store.
 func (c *Client) PutReplica(ctx context.Context, node string, r store.Record) error {

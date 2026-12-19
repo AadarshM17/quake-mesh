@@ -14,6 +14,7 @@ import (
 
 	"github.com/AadarshM17/quake-mesh/internal/antientropy"
 	"github.com/AadarshM17/quake-mesh/internal/api"
+	"github.com/AadarshM17/quake-mesh/internal/gossip"
 	"github.com/AadarshM17/quake-mesh/internal/replicate"
 	"github.com/AadarshM17/quake-mesh/internal/ring"
 	"github.com/AadarshM17/quake-mesh/internal/store"
@@ -36,6 +37,12 @@ type Options struct {
 	HandoffInterval time.Duration
 	// NoReadRepair turns read repair off (it is on by default).
 	NoReadRepair bool
+	// Gossip configures every node's membership protocol. Rounds only run
+	// after StartGossip or when the caller calls Node.Gossip.Tick.
+	Gossip gossip.Config
+	// WrapGossip, if set, wraps the client each node's gossip uses, for
+	// example with chaos.Net.Gossip. It gets the node id.
+	WrapGossip func(self string, t gossip.Transport) gossip.Transport
 }
 
 // DefaultHandoffInterval is how often nodes retry pending hints.
@@ -49,8 +56,10 @@ type Node struct {
 	Coord *replicate.Coordinator
 	// AE serves this node's Merkle trees and runs its syncs with
 	// co-replicas over the cluster's HTTP client.
-	AE  *antientropy.Node
-	srv *http.Server
+	AE *antientropy.Node
+	// Gossip is this node's membership view and failure detector.
+	Gossip *gossip.Node
+	srv    *http.Server
 }
 
 // Local is a running in-process cluster.
@@ -107,7 +116,12 @@ func Start(opts Options) (*Local, error) {
 			n.Coord.Repair = replicate.NewReadRepair()
 		}
 		n.AE = &antientropy.Node{Self: id, Ring: l.Ring, N: opts.Config.N, Local: n.Store}
-		n.srv = &http.Server{Handler: (&api.Server{Coord: n.Coord, AE: n.AE}).Handler(), ReadHeaderTimeout: 5 * time.Second}
+		var gt gossip.Transport = l.Client
+		if opts.WrapGossip != nil {
+			gt = opts.WrapGossip(id, gt)
+		}
+		n.Gossip = gossip.New(id, ids, gt, opts.Gossip)
+		n.srv = &http.Server{Handler: (&api.Server{Coord: n.Coord, AE: n.AE, Gossip: n.Gossip}).Handler(), ReadHeaderTimeout: 5 * time.Second}
 		l.Client.SetPeer(id, n.URL)
 		l.Nodes = append(l.Nodes, n)
 		go func() { _ = n.srv.Serve(ln) }()
@@ -124,6 +138,14 @@ func Start(opts Options) (*Local, error) {
 func (l *Local) StartAntiEntropy(every time.Duration) {
 	for _, n := range l.Nodes {
 		go n.AE.Run(l.bg, l.Client, every)
+	}
+}
+
+// StartGossip makes every node run a gossip round every interval until
+// Close.
+func (l *Local) StartGossip(every time.Duration) {
+	for _, n := range l.Nodes {
+		go n.Gossip.Run(l.bg, every)
 	}
 }
 
