@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -16,7 +19,8 @@ import (
 
 // runReport is what `quakectl run` measured.
 type runReport struct {
-	Events       int
+	Events       int // USGS events in the extract
+	Derived      int // derived older versions also replayed (-derived), not USGS data
 	Skipped      int
 	Failed       int
 	Elapsed      time.Duration
@@ -25,6 +29,8 @@ type runReport struct {
 	PerNode      map[string]int
 	StoredByNode map[string]int
 	PrimaryTiles map[string]int
+	Aliases      int    // ids resolving to another event's record, summed over nodes
+	State        string // sha256 over every node's records, in node order
 }
 
 func runCmd(args []string, out io.Writer) (*runReport, error) {
@@ -37,6 +43,7 @@ func runCmd(args []string, out io.Writer) (*runReport, error) {
 	w := fs.Int("w", 2, "write quorum (W)")
 	r := fs.Int("r", 2, "read quorum (R)")
 	workers := fs.Int("workers", 8, "concurrent replay workers")
+	derived := fs.Bool("derived", false, "also replay DERIVED older single-network versions of each multi-network event (not USGS data)")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -53,17 +60,21 @@ func runCmd(args []string, out io.Writer) (*runReport, error) {
 	defer cl.Close()
 	ctx := context.Background()
 
-	rep := replay.Run(ctx, evs, cl.Ring, *workers, func(ctx context.Context, node string, ev ingest.Event) error {
+	writes, nDerived := evs, 0
+	if *derived {
+		writes, nDerived = replay.WithDerived(evs)
+	}
+	rep := replay.Run(ctx, writes, cl.Ring, *workers, func(ctx context.Context, node string, ev ingest.Event) error {
 		_, err := cl.Client.WriteEvent(ctx, cl.Node(node).URL, ev)
 		return err
 	})
 
 	res := &runReport{
-		Events: len(evs), Skipped: len(skips), Failed: rep.Failed, Elapsed: rep.Elapsed,
+		Events: len(evs), Derived: nDerived, Skipped: len(skips), Failed: rep.Failed, Elapsed: rep.Elapsed,
 		PerNode: rep.PerNode, StoredByNode: map[string]int{}, PrimaryTiles: map[string]int{},
 	}
 	// Writes return after W acks; give the remaining replica writes a moment.
-	want := (len(evs) - rep.Failed) * min(cfg.N, *nodes)
+	want := len(evs) * min(cfg.N, *nodes)
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if res.Copies = countCopies(cl, evs); res.Copies >= want {
 			break
@@ -80,13 +91,20 @@ func runCmd(args []string, out io.Writer) (*runReport, error) {
 		res.PrimaryTiles[cl.Ring.Primary(string(t))]++
 	}
 	for _, nd := range cl.Nodes {
-		res.StoredByNode[nd.ID] = nd.Store.Stats().Events
+		st := nd.Store.Stats()
+		res.StoredByNode[nd.ID] = st.Events
+		res.Aliases += st.Aliases
 	}
+	res.State = stateHash(cl)
 
 	fmt.Fprintf(out, "quake-mesh run: %d nodes, N=%d W=%d R=%d, %d vnodes\n", *nodes, cfg.N, cfg.W, cfg.R, *vnodes)
 	fmt.Fprintf(out, "data:    %s (%d events, %d skipped)\n", *data, res.Events, res.Skipped)
+	if *derived {
+		fmt.Fprintf(out, "derived: +%d older single-network versions built from the ids lists (DERIVED, not USGS data)\n", res.Derived)
+	}
+	ok := len(writes) - res.Failed
 	fmt.Fprintf(out, "replay:  %d quorum writes in %.3fs (%.0f writes/s), %d failed\n",
-		res.Events-res.Failed, res.Elapsed.Seconds(), float64(res.Events-res.Failed)/res.Elapsed.Seconds(), res.Failed)
+		ok, res.Elapsed.Seconds(), float64(ok)/res.Elapsed.Seconds(), res.Failed)
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', tabwriter.AlignRight)
 	fmt.Fprintln(tw, "node\tprimary tiles\tevents ingested\tevents stored\t")
 	for _, nd := range cl.Nodes {
@@ -95,20 +113,35 @@ func runCmd(args []string, out io.Writer) (*runReport, error) {
 	tw.Flush()
 	fmt.Fprintf(out, "copies:  %d replica copies (%.2f per event)\n", res.Copies, float64(res.Copies)/float64(max(res.Events, 1)))
 	fmt.Fprintf(out, "verify:  %d/%d quorum reads returned the replayed revision\n", res.Verified, res.Events)
+	fmt.Fprintf(out, "state:   %d aliases, sha256 %s\n", res.Aliases, res.State[:16])
 	if res.Failed > 0 || res.Verified != res.Events {
 		return res, fmt.Errorf("run did not verify: %d failed writes, %d/%d verified", res.Failed, res.Verified, res.Events)
 	}
 	return res, nil
 }
 
+// countCopies counts node stores that hold each event at its replayed
+// revision or newer (an older derived version does not count).
 func countCopies(cl *cluster.Local, evs []ingest.Event) int {
 	c := 0
 	for _, nd := range cl.Nodes {
 		for _, ev := range evs {
-			if _, ok := nd.Store.Get(ev.ID); ok {
+			if r, ok := nd.Store.Get(ev.ID); ok && r.Event.Updated >= ev.Updated {
 				c++
 			}
 		}
 	}
 	return c
+}
+
+// stateHash fingerprints the cluster's final state: every node's records,
+// alias lists included, in node order.
+func stateHash(cl *cluster.Local) string {
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	for _, nd := range cl.Nodes {
+		enc.Encode(nd.ID)
+		enc.Encode(nd.Store.All())
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
