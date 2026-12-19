@@ -10,6 +10,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Release v1.0.0 with binaries ([#46]).
 
+### Fixed
+
+- `PUT /events/{id}` answered 200 to `{}`, `null` or a body missing `time`, `updated`, `lat` or `lon`, storing a phantom event at 0,0 with LWW clock 0 on every replica, and ignored anything after the first JSON value; such bodies are now a 400 and nothing is stored.
+
 ## [1.0.0] - 2026-12-19
 
 The first release: a leaderless store for USGS earthquake events with quorum
