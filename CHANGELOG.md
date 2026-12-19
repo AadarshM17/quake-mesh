@@ -12,7 +12,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- `PUT /events/{id}` answered 200 to `{}`, `null` or a body missing `time`, `updated`, `lat` or `lon`, storing a phantom event at 0,0 with LWW clock 0 on every replica, and ignored anything after the first JSON value; such bodies are now a 400 and nothing is stored.
+- `PUT /events/{id}` answered 200 to `{}`, `null` or a body missing `time`, `updated`, `lat` or `lon`, storing a phantom event at 0,0 with LWW clock 0 on every replica, and ignored anything after the first JSON value; such bodies are now a 400 and nothing is stored. ([#50])
 
 ## [1.0.0] - 2026-12-19
 
@@ -98,3 +98,4 @@ request per roadmap item.
 [#44]: https://github.com/AadarshM17/quake-mesh/pull/44
 [#45]: https://github.com/AadarshM17/quake-mesh/pull/45
 [#46]: https://github.com/AadarshM17/quake-mesh/pull/46
+[#50]: https://github.com/AadarshM17/quake-mesh/pull/50
