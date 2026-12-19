@@ -16,16 +16,24 @@ Project type: cli-or-library-package
 cli-tool; UI: terminal; stack: Go 1.22 (standard library only: net/http, encoding/json, context, sync, hash/fnv, log/slog, testing with -race and fuzzing), Consistent-hash ring with virtual nodes for tile ownership, Gossip membership with failure detection (SWIM-style, simplified), Merkle-tree anti-entropy and read repair, Last-writer-wins registers keyed by USGS updated time, with node-id tie-breaks, JSON over HTTP node API with an OpenAPI 3 spec file, Docker and docker compose for a 5-node local cluster, GitHub Actions (go vet, go test -race, build, release binaries), Git tags for versioned releases (v0.1.0 and up)
 
 ## Modules
-- ingest: fetches the USGS FDSN query or the live feed, normalises GeoJSON features, and maps each event to a 1-degree tile. Uses an If-Modified-Since cache and backoff.
-- ring: consistent-hash ring with virtual nodes that assigns each tile an owner and R-1 replicas, and rebalances when members change
-- gossip: heartbeat-based membership and failure detection that spreads alive, suspect and dead states
+The package table and diagram in the README's Architecture section are the
+current map of the code; `readme_test.go` checks them against the packages
+and routes. In short:
+- ingest: normalises USGS GeoJSON features, ids and bounding boxes, and maps each event to a 1-degree tile.
+- feed: polls the live past-day feed with If-Modified-Since, backoff (Retry-After on 429) and a filter for a node's primary tiles.
+- ring: consistent-hash ring with 128 virtual nodes that assigns each tile an ordered list of N owners.
+- gossip: SWIM-style membership and failure detection that spreads alive, suspect and dead states with incarnation numbers.
+- rebalance: puts every member gossip does not consider dead on the ring and hands off the records of tiles whose owners changed.
 - store: per-node event store. LWW merge on the USGS updated time. Merges events that are the same quake under different network ids using the ids field.
-- replicate: write fan-out with a configurable write quorum W and read quorum R, hinted handoff for down replicas, and read repair
-- antientropy: Merkle tree per tile range, periodic comparison between replicas, and transfer of only the differing events
-- api: node HTTP API (PUT/GET /events/{id}, GET /tiles/{t}/events, GET /query?bbox=&minmag=, /cluster/status, /metrics) with an OpenAPI file
-- chaos: in-process fault injector that drops, delays and reorders messages, partitions the network, and crashes and restarts nodes on a seeded schedule
-- replay: feeds the historical month into the cluster in timestamp order, including later revisions, so every run can be repeated
-- quakectl: CLI with subcommands run, chaos, status and top. top is a live terminal view of ring ownership, node state and replica lag.
+- replicate: write fan-out with a configurable write quorum W and read quorum R, hinted handoff for down replicas, read repair and the write gate ring changes wait behind.
+- antientropy: Merkle tree per pair of co-replicas over their shared tiles, top-down comparison and transfer of only the differing events.
+- api: node HTTP API (PUT/GET /events/{id}, GET /tiles/{t}/events, GET /query?bbox=&minmag=, /cluster/status, /metrics, replica, Merkle and gossip routes) with an OpenAPI file and a contract test.
+- cluster: starts N nodes in one process on loopback ports, with hooks to wrap their transports.
+- chaos: in-process fault injector that drops, delays and reorders messages, partitions the network, and crashes and restarts nodes on a seeded schedule.
+- scenario: seeded partition, heal and crash runs that measure divergence, rounds to convergence, lost writes and reads during the split.
+- replay: feeds the historical month into the cluster in origin-time order, optionally with derived older revisions, so every run can be repeated.
+- stats: nearest-rank percentiles.
+- quakectl: CLI with subcommands run, bench, chaos, poll, load, replay, serve, status and top. top is a live terminal view of ring ownership, node state and replica lag.
 
 ## Results to measure
 - Convergence time: seconds (and gossip rounds) until all replicas hold identical Merkle roots after a partition heals. Reported as p50 and p99 over 50 seeded chaos runs.
