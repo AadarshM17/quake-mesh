@@ -71,24 +71,40 @@ type Status struct {
 	Rebalance *rebalance.Stats `json:"rebalance,omitempty"`
 }
 
+// route is one entry of the node's routing table.
+type route struct {
+	pattern string // ServeMux pattern: "METHOD /path"
+	handler http.HandlerFunc
+}
+
+// routes is the node's routing table. api/openapi.yaml documents every
+// entry; the contract test fails when the two disagree.
+func (s *Server) routes() []route {
+	return []route{
+		{"PUT /events/{id}", s.putEvent},
+		{"GET /events/{id}", s.getEvent},
+		{"PUT /replica/events/{id}", s.putReplica},
+		{"GET /replica/events/{id}", s.getReplica},
+		{"GET /tiles/{tile}/events", s.tileEvents},
+		{"GET /query", s.query},
+		{"GET /replica/query", s.queryReplica},
+		{"GET /metrics", s.metricsPage},
+		{"GET /cluster/status", s.status},
+		{"GET /merkle/{peer}", s.merkleRoot},
+		{"GET /merkle/{peer}/children", s.merkleChildren},
+		{"GET /merkle/{peer}/leaves", s.merkleLeaves},
+		{"POST /gossip/ping", s.gossipPing},
+		{"POST /gossip/ping-req", s.gossipPingReq},
+	}
+}
+
 // Handler returns the routing table, wrapped so /metrics counts every
 // request.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("PUT /events/{id}", s.putEvent)
-	mux.HandleFunc("GET /events/{id}", s.getEvent)
-	mux.HandleFunc("PUT /replica/events/{id}", s.putReplica)
-	mux.HandleFunc("GET /replica/events/{id}", s.getReplica)
-	mux.HandleFunc("GET /tiles/{tile}/events", s.tileEvents)
-	mux.HandleFunc("GET /query", s.query)
-	mux.HandleFunc("GET /replica/query", s.queryReplica)
-	mux.HandleFunc("GET /metrics", s.metricsPage)
-	mux.HandleFunc("GET /cluster/status", s.status)
-	mux.HandleFunc("GET /merkle/{peer}", s.merkleRoot)
-	mux.HandleFunc("GET /merkle/{peer}/children", s.merkleChildren)
-	mux.HandleFunc("GET /merkle/{peer}/leaves", s.merkleLeaves)
-	mux.HandleFunc("POST /gossip/ping", s.gossipPing)
-	mux.HandleFunc("POST /gossip/ping-req", s.gossipPingReq)
+	for _, rt := range s.routes() {
+		mux.HandleFunc(rt.pattern, rt.handler)
+	}
 	return s.count(mux)
 }
 

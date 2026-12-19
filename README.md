@@ -118,6 +118,17 @@ Node API:
 | `POST /gossip/ping` | Body `{from, members}`. Merges the sender's member list and acks with this node's list. |
 | `POST /gossip/ping-req?target=T` | Same body. Pings `T` for the sender and acks with this node's list; 504 if `T` does not answer. |
 
+[`api/openapi.yaml`](api/openapi.yaml) is the OpenAPI 3 description of these
+routes: parameters, request and response bodies, and every status code each
+one returns. `internal/api/contract_test.go` keeps it honest. The server's
+routes live in one table (`Server.routes` in `internal/api/server.go`), and
+the test fails if a route is missing from the spec or the spec names a route
+the server does not register. It then sends 35 requests to a three-node
+cluster, one with anti-entropy and gossip on and one with both off, and reads
+back the `(route, status)` pairs each node counted for `/metrics`. Every pair
+must be declared in the spec, and every status code the spec declares must
+show up, except 500, which no request from outside can cause.
+
 ## Results
 
 All numbers below were produced on 2026-12-18 by the commands shown, on an
