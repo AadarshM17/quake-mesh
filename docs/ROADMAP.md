@@ -12,7 +12,7 @@ comes with its own tests.
 2. Hinted handoff for unreachable replicas. Done.
 3. Read repair on quorum reads. Done.
 4. Merkle-tree anti-entropy between replicas. Done.
-5. LWW merge property tests and a derived-revision replay (labelled as derived).
+5. LWW merge property tests and a derived-revision replay (labelled as derived). Done.
 6. SWIM-style gossip membership with failure detection.
 7. Ring rebalancing and tile handoff on membership change.
 8. `quakectl chaos`: partition, heal and crash scenarios; convergence p50/p99

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/AadarshM17/quake-mesh/internal/ingest"
+	"github.com/AadarshM17/quake-mesh/internal/replay"
 )
 
 func rec(id string, updated int64, origin string, ids ...string) Record {
@@ -123,15 +124,8 @@ func TestOrderIndependenceOnFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	var recs []Record
-	for _, ev := range evs {
+	for _, ev := range append(evs, replay.Derive(evs)...) { // derived, not from USGS
 		recs = append(recs, Record{Event: ev, Origin: "n1"})
-		if len(ev.IDs) > 1 {
-			for i, id := range ev.IDs { // derived, not from USGS
-				d := ev
-				d.ID, d.IDs, d.Updated = id, []string{id}, ev.Updated-int64(1000*(i+1))
-				recs = append(recs, Record{Event: d, Origin: "n1"})
-			}
-		}
 	}
 	var first []Record
 	for seed := int64(1); seed <= 5; seed++ {

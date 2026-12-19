@@ -40,5 +40,8 @@ jobs:
       - name: end-to-end replay of the committed USGS extract
         run: go run ./cmd/quakectl run
 
+      - name: replay with derived older versions
+        run: go run ./cmd/quakectl run -derived
+
       - name: benchmark (one round)
         run: go run ./cmd/quakectl bench -rounds 1

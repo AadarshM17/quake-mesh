@@ -8,3 +8,4 @@
 - Hinted handoff: a coordinator keeps a bounded queue of writes a replica missed and redelivers them when the replica answers again; `/cluster/status` reports pending, stored, delivered and dropped hints. ([#23])
 - Read repair: after a quorum read, the coordinator pushes the newest record to replicas that replied with an older or missing copy; `/cluster/status` reports repair counts under `readRepair`. ([#24])
 - Merkle-tree anti-entropy: co-replicas compare trees over the tiles they share and exchange only the differing records; `GET /merkle/{peer}`, `/merkle/{peer}/children` and `/merkle/{peer}/leaves` expose the trees, and `/cluster/status` reports sync counts under `antiEntropy`. ([#25])
+- `quakectl run -derived` also replays older single-network versions derived from each event's ids list (labelled as derived, not USGS data) and prints a final-state hash; `testing/quick` properties check that the store merge is commutative, associative and idempotent. ([#28])

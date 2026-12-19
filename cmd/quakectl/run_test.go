@@ -50,3 +50,30 @@ func TestDispatchErrors(t *testing.T) {
 		t.Fatal("expected error for W > N")
 	}
 }
+
+// The derived replay also feeds 620 older single-network versions (derived
+// from the ids lists, not USGS data). Every one is older than its real event
+// and lists a subset of its ids, so the cluster must end in exactly the
+// state of the plain replay.
+func TestRunDerivedEndsInPlainState(t *testing.T) {
+	var out bytes.Buffer
+	plain, err := runCmd([]string{"-data", fixturePath}, &out)
+	if err != nil {
+		t.Fatalf("plain: %v\n%s", err, out.String())
+	}
+	out.Reset()
+	derived, err := runCmd([]string{"-data", fixturePath, "-derived"}, &out)
+	if err != nil {
+		t.Fatalf("derived: %v\n%s", err, out.String())
+	}
+	if derived.Derived != 620 || derived.Failed != 0 || derived.Verified != 1000 {
+		t.Fatalf("derived report %+v", derived)
+	}
+	if derived.State != plain.State || derived.Aliases != plain.Aliases || derived.Copies != plain.Copies {
+		t.Fatalf("final states differ: plain %s (%d aliases), derived %s (%d aliases)",
+			plain.State, plain.Aliases, derived.State, derived.Aliases)
+	}
+	if !strings.Contains(out.String(), "DERIVED, not USGS data") {
+		t.Fatalf("derived output is not labelled:\n%s", out.String())
+	}
+}
