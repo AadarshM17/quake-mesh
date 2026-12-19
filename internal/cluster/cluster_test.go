@@ -128,3 +128,60 @@ func TestStartGossipKeepsHealthyClusterAlive(t *testing.T) {
 		}
 	}
 }
+
+func TestAddNodeJoinsRingThroughGossip(t *testing.T) {
+	cl, err := Start(Options{Nodes: 3, Config: replicate.DefaultConfig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	ctx := context.Background()
+	for i := 0; i < 200; i++ {
+		if _, err := cl.Client.WriteEvent(ctx, cl.Node("n1").URL, benchEvent(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n4, err := cl.AddNode()
+	if err != nil || n4.ID != "n4" {
+		t.Fatalf("AddNode: %v %v", n4, err)
+	}
+	if _, err := cl.Rebalance(ctx, "n9"); err == nil {
+		t.Fatal("unknown viewer accepted")
+	}
+	// Before gossip spreads n4, n1's view does not have it: nothing moves.
+	if rep, err := cl.Rebalance(ctx, "n1"); err != nil || rep.MovedTiles != 0 {
+		t.Fatalf("early rebalance %+v %v", rep, err)
+	}
+	for r := 0; r < 20; r++ {
+		for _, n := range cl.Nodes {
+			n.Gossip.Tick(ctx)
+		}
+	}
+	rep, err := cl.Rebalance(ctx, "n1")
+	if err != nil || fmt.Sprint(rep.Added) != "[n4]" || rep.MovedTiles == 0 {
+		t.Fatalf("rebalance %+v %v", rep, err)
+	}
+	cl.Gate.Wait()
+	if n4.Store.Stats().Events == 0 {
+		t.Fatal("n4 received no records")
+	}
+	for i := 0; i < 200; i++ {
+		ev := benchEvent(i)
+		copies := 0
+		for _, n := range cl.Nodes {
+			if _, ok := n.Store.Get(ev.ID); ok {
+				copies++
+			}
+		}
+		if copies != 3 {
+			t.Fatalf("%s has %d copies", ev.ID, copies)
+		}
+	}
+	st, err := cl.Client.Status(ctx, n4.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Members) != 4 || st.Rebalance == nil || st.Rebalance.Changes != 1 || st.Rebalance.MovedTiles != rep.MovedTiles {
+		t.Fatalf("status %+v rebalance %+v", st.Members, st.Rebalance)
+	}
+}
