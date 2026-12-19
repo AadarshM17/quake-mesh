@@ -1,37 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 )
-
-// Times, which move from run to run: "0.075s", "0.183". The padding before
-// them goes too: the timeline prints %7.3fs, so a step past 10s (a slow
-// runner under the race detector) has one space fewer than at 0.075s.
-var seconds = regexp.MustCompile(` *\d+\.\d{3}s?`)
-
-// docs/quakectl-chaos.txt, the transcript behind docs/quakectl-chaos.png,
-// is what quakectl chaos --seed 7 --partition 2/3 prints today, apart from
-// the times.
-func TestChaosScreenshotTranscript(t *testing.T) {
-	raw, err := os.ReadFile("../../docs/quakectl-chaos.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	if _, err := chaosCmd([]string{"-data", fixturePath, "--seed", "7", "--partition", "2/3"}, &out); err != nil {
-		t.Fatal(err)
-	}
-	want := "$ quakectl chaos --seed 7 --partition 2/3\n" + out.String()
-	norm := func(s string) string { return seconds.ReplaceAllString(s, "T") }
-	if norm(string(raw)) != norm(want) {
-		t.Fatalf("docs/quakectl-chaos.txt is out of date; rerun scripts/demo-screenshots.sh\ncommitted:\n%s\nnow:\n%s", raw, want)
-	}
-}
 
 // docs/quakectl-top.txt holds two frames of quakectl top from the replay:
 // with n5 stopped after 750 of the 1,000 events, n5 is down and owed

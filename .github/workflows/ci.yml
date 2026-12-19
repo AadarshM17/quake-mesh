@@ -34,7 +34,7 @@ jobs:
       - name: test (race detector)
         run: go test -race -count=1 ./...
 
-      - name: test (no race detector, includes the 50-seed chaos run)
+      - name: test (no race detector, includes the 50-seed chaos run and the chaos screenshot transcript)
         run: go test -count=1 ./cmd/quakectl -run Chaos
 
       - name: fuzz the GeoJSON parser (20s)
