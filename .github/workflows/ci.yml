@@ -102,6 +102,8 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      GO_IMAGE: mirror.gcr.io/library/golang:1.22-alpine
     steps:
       - uses: actions/checkout@v4
 
@@ -109,8 +111,28 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # Docker Hub can time out from the runner (i/o timeout resolving
+      # golang:1.22-alpine), and BuildKit resolves base image metadata from
+      # the registry even when the image was pulled first. So the build uses
+      # Google's Docker Hub mirror for the golang image (same image, same
+      # tag), and the base images are pulled with retries before the build.
+      - name: pull the base images (with retries)
+        run: |
+          for image in "$GO_IMAGE" gcr.io/distroless/static-debian12:nonroot; do
+            for attempt in 1 2 3 4 5; do
+              docker pull "$image" && break
+              if [ "$attempt" = 5 ]; then echo "could not pull $image"; exit 1; fi
+              echo "pull of $image failed (attempt $attempt), retrying"; sleep $((attempt * 10))
+            done
+          done
+
       - name: build the image
-        run: docker compose build
+        run: |
+          for attempt in 1 2 3; do
+            docker compose build && exit 0
+            echo "docker compose build failed (attempt $attempt), retrying"; sleep $((attempt * 10))
+          done
+          exit 1
 
       - name: start the 5-node cluster
         run: docker compose up -d

@@ -45,7 +45,9 @@ paths:
       description: |
         The node computes the event's tile from lat and lon (a tile sent by
         the client is replaced) and normalises the ids list. The body's id may
-        be left out; if present it must match the path.
+        be left out; if present it must match the path. time, updated, lat
+        and lon are required and may not be null, and the body must hold one
+        JSON object with nothing after it; otherwise the answer is 400.
       requestBody:
         required: true
         content:

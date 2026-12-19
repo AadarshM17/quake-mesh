@@ -7,9 +7,11 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -118,7 +120,12 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) putEvent(w http.ResponseWriter, r *http.Request) {
 	var ev ingest.Event
-	if !decode(w, r, &ev) {
+	raw, ok := decodeBody(w, r, &ev)
+	if !ok {
+		return
+	}
+	if missing := missingEventFields(raw); missing != "" {
+		writeErr(w, http.StatusBadRequest, "event needs "+missing)
 		return
 	}
 	id := r.PathValue("id")
@@ -468,13 +475,56 @@ func (s *Server) fail(w http.ResponseWriter, op string, err error) {
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	_, ok := decodeBody(w, r, v)
+	return ok
+}
+
+// decodeBody reads one JSON value from the request body into v and returns
+// the raw bytes. Unknown fields, an empty body and anything but whitespace
+// after the value are a 400.
+func decodeBody(w http.ResponseWriter, r *http.Request, v any) ([]byte, bool) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
-		return false
+		return nil, false
 	}
-	return true
+	if _, err := dec.Token(); err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "bad json: data after the first value")
+		return nil, false
+	}
+	return raw, true
+}
+
+// missingEventFields names the event fields a client write must carry but
+// that raw leaves out or sets to null. Decoding alone cannot tell, since a
+// missing updated, time, lat or lon reads as 0: the write would be stored
+// at 0,0 with LWW clock 0.
+func missingEventFields(raw []byte) string {
+	var present struct {
+		Time    *json.RawMessage `json:"time"`
+		Updated *json.RawMessage `json:"updated"`
+		Lat     *json.RawMessage `json:"lat"`
+		Lon     *json.RawMessage `json:"lon"`
+	}
+	if err := json.Unmarshal(raw, &present); err != nil {
+		return "a JSON object body"
+	}
+	var missing []string
+	for _, f := range []struct {
+		name string
+		v    *json.RawMessage
+	}{{"time", present.Time}, {"updated", present.Updated}, {"lat", present.Lat}, {"lon", present.Lon}} {
+		if f.v == nil {
+			missing = append(missing, f.name)
+		}
+	}
+	return strings.Join(missing, ", ")
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
