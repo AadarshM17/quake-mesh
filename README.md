@@ -1,5 +1,7 @@
 # quake-mesh
 
+[![ci](https://github.com/AadarshM17/quake-mesh/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AadarshM17/quake-mesh/actions/workflows/ci.yml?query=branch%3Amain)
+
 A small replicated store for USGS earthquake events, written in Go with only
 the standard library. Nodes split the world into 1-degree tiles with a
 consistent-hash ring, copy every write to N replicas over a JSON/HTTP API, and
@@ -20,7 +22,8 @@ one node per process, with a Dockerfile and a 5-node docker compose
 cluster, and `quakectl status` and `quakectl top`, which print one node's
 view and a live cluster view, with screenshots of `top` and of the chaos
 timeline captured by a script. Later items are listed in order in
-[docs/ROADMAP.md](docs/ROADMAP.md).
+[docs/ROADMAP.md](docs/ROADMAP.md), and changes by version in
+[CHANGELOG.md](CHANGELOG.md).
 
 ![Real output of quakectl run and quakectl bench](docs/quakectl-run.png)
 
