@@ -6,7 +6,7 @@ consistent-hash ring, copy every write to N replicas over a JSON/HTTP API, and
 answer reads with a read quorum.
 
 This is the foundation of the project plus a seeded fault injector, hinted
-handoff and read repair. Gossip membership, anti-entropy and the `quakectl chaos` scenarios
+handoff, read repair and Merkle-tree anti-entropy. Gossip membership and the `quakectl chaos` scenarios
 described in [docs/DESIGN.md](docs/DESIGN.md) are not built yet;
 [docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
 
@@ -38,7 +38,9 @@ correct event set, and how fast?
   always overlap. A replica that misses a write gets a hint on the
   coordinator, which hands the write over once that replica answers again.
   A read pushes the newest copy it saw to any replica that answered with an
-  older copy or none (read repair).
+  older copy or none (read repair). In the background, co-replicas compare
+  Merkle trees over the tiles they share and exchange only the records that
+  differ (anti-entropy).
 - **Conflict handling**: each event is a last-writer-wins register ordered by
   the USGS `updated` time, then the writing node's id, then the event id.
   Records that share any id from the USGS `ids` field are folded into one
@@ -76,6 +78,7 @@ flowchart LR
 | `internal/ring` | Consistent-hash ring with virtual nodes |
 | `internal/store` | Per-node LWW store with id-alias merging and a tile index |
 | `internal/replicate` | Quorum write fan-out and quorum reads over a `Transport` interface; bounded hinted handoff; read repair |
+| `internal/antientropy` | Merkle tree per pair of co-replicas over their shared tiles; top-down comparison and transfer of only the differing records |
 | `internal/api` | Node HTTP routes and the client nodes use to call each other |
 | `internal/cluster` | Start N nodes in one process, each on its own loopback port |
 | `internal/replay` | Feed events in origin-time order through each tile's primary |
@@ -92,7 +95,10 @@ Node API:
 | `PUT /replica/events/{id}` | Store a record in this node only (called by coordinators). |
 | `GET /replica/events/{id}` | Read this node's local copy. |
 | `GET /tiles/{tile}/events` | This node's local records for one tile. |
-| `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for, hint counters (`pending`, `max`, `stored`, `delivered`, `dropped`, `byTarget`) and read-repair counters (`reads`, `repaired`, `failed`). |
+| `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for, hint counters (`pending`, `max`, `stored`, `delivered`, `dropped`, `byTarget`) and read-repair counters (`reads`, `repaired`, `failed`) and anti-entropy counters (`syncs`, `equal`, `roundTrips`, `tiles`, `pulled`, `pushed`, `failed`). |
+| `GET /merkle/{peer}` | Root hash, height and leaf count of this node's tree over the tiles it shares with `peer`. 404 if `peer` is not a member. |
+| `GET /merkle/{peer}/children?level=L&i=a,b` | Child hashes of tree nodes `a`, `b` at level `L` (leaves are level 0; up to 256 indexes). |
+| `GET /merkle/{peer}/leaves?i=a,b` | The tiles at leaf indexes `a`, `b` and the `(id, updated, origin)` digests this node holds in each. |
 
 ## Results
 
@@ -220,6 +226,52 @@ awaited in the background instead of cancelled): quorum write 6,629 ops/s,
 p50 0.97 ms, p99 3.05 ms; quorum read 5,709 ops/s, p50 1.27 ms, p99 3.44 ms.
 The table above and the screenshot are from the earlier run.
 
+### Anti-entropy
+
+For each pair of nodes, the tiles both own (by the ring and N) are listed in
+a fixed order; in the 5-node cluster with N=3, n3 shares 16,676 to 21,765
+of the 64,800 tiles with each other node. Each node builds a Merkle tree over that list: a leaf hashes the
+sorted `(id, updated, origin)` digests of one tile (an empty tile hashes to
+0), and each inner node hashes its 16 children. To sync, a node asks the
+co-replica for its root; if the roots differ it asks for the children of
+the differing nodes one level at a time, then for the digests of the
+differing leaves, and finally fetches the records the peer holds newer or
+it lacks (`GET /replica/events/{id}`) and sends the ones it holds newer or
+the peer lacks (`PUT /replica/events/{id}`). Equal replicas cost one
+request. `antientropy.Node.SyncAll` runs one
+round with every co-replica, `Run` repeats it on a timer, and
+`cluster.Local.StartAntiEntropy(every)` starts it on every node.
+
+`go test -race -count=1 -v ./internal/antientropy`, two replicas of the
+1,000-event extract with seeded random divergence (5% of events only on
+each side, 3% with a newer version on each side; the newer versions are
+derived, `updated` + 60 s, not USGS revisions):
+
+| seed | differing events | pulled | pushed | differing tiles | requests |
+|---|---|---|---|---|---|
+| 1 | 169 | 77 | 92 | 131 | 6 |
+| 2 | 201 | 106 | 95 | 149 | 6 |
+| 3 | 149 | 72 | 77 | 113 | 6 |
+| 4 | 168 | 83 | 85 | 123 | 6 |
+| 5 | 167 | 83 | 84 | 131 | 6 |
+
+In every case the ids that crossed the transport were exactly the differing
+ids, the two stores were identical afterwards, and a second sync sent one
+request (equal roots) and moved nothing. One changed record costs 6
+requests: the root, one per inner level, and one for the leaf digests.
+
+`go test -count=1 -v -run AntiEntropy ./internal/chaos`, two runs on the same
+machine, 5-node HTTP cluster, N=3, W=2, hinted handoff and read repair off,
+n3 crashed for writes 200 to 799 of the extract:
+
+- n3 was missing 365 of the events it owns. One anti-entropy round from n3
+  with its 4 co-replicas sent 19 tree and digest requests, found 214 differing
+  tiles and pulled exactly those 365 records (171 ms and 167 ms; about
+  1.8 s with `-race`). It pushed nothing.
+- Afterwards a round from every node found equal roots on every pair.
+- With `StartAntiEntropy(50ms)` on all five nodes instead, n3 held all 365
+  after 278 ms and 303 ms.
+
 ## How to run
 
 Needs Go 1.22 or newer. No other dependencies.
@@ -246,8 +298,15 @@ CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
   can still store its own copy if a client writes through it.
 - Hints live in coordinator memory: a coordinator that restarts, or a hint
   refused at the bound, leaves the replica stale until something rewrites it
-  or reads it. Read repair only heals keys that are read; Merkle anti-entropy,
-  planned next, is for the rest.
+  or reads it. Read repair only heals keys that are read; anti-entropy heals
+  the rest on its next round.
+- Anti-entropy traffic goes over the cluster's HTTP client directly, not
+  through `Options.WrapTransport`, so the chaos transport does not drop or
+  partition it yet. Trees are rebuilt from the store on every request (O(records
+  + tiles)), not maintained incrementally, and the hash compares only `(id,
+  updated, origin)`, so two copies that differ only in their alias lists look
+  equal. The walk down the tree reads a fresh tree per request, so writes
+  during a sync can make it pull or push a record that was just written.
 - Read repair is not retried: a repair write that fails is counted and left
   for the next read. Repair only happens after a read reaches its quorum.
 - A hint is stored on any failed put, including a timeout where the replica
