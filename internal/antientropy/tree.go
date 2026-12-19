@@ -93,11 +93,16 @@ type Tree struct {
 	levels [][]uint64
 }
 
-// Build hashes st's records in tiles into a tree.
+// Build hashes st's records in tiles into a tree. It reads the store once,
+// so the tree is one snapshot, and costs O(records + tiles).
 func Build(st *store.Store, tiles []ingest.Tile) *Tree {
+	byTile := map[ingest.Tile][]Digest{}
+	for _, r := range st.All() { // sorted by id, so each tile's list is too
+		byTile[r.Event.Tile] = append(byTile[r.Event.Tile], DigestOf(r))
+	}
 	leaves := make([]uint64, len(tiles))
 	for i, t := range tiles {
-		leaves[i] = leafHash(TileDigests(st, t))
+		leaves[i] = leafHash(byTile[t])
 	}
 	tr := &Tree{Tiles: tiles, levels: [][]uint64{leaves}}
 	for cur := leaves; len(cur) > 1; {
