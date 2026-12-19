@@ -1,0 +1,40 @@
+$ quakectl chaos --seed 7 --partition 2/3
+quake-mesh chaos: 5 nodes, N=3 W=2 R=2, partition 2/3, crash true, 1000 events (250 before the split), seeds 7-7
+
+seed 7 timeline:
+    0.075s  healthy: 250 writes, 250 acknowledged
+    0.075s  split {n4,n5} | {n1,n2,n3}
+    0.152s  crash n4
+    0.216s  divergent writes on {n4,n5}: 70 acknowledged, 305 failed
+    0.217s  divergent writes on {n1,n2,n3}: 244 acknowledged, 131 failed
+    0.310s  reads at R=1 from {n4,n5}: 381 of 564 GETs answered, 124 of them stale
+    0.310s  reads at R=1 from {n1,n2,n3}: 564 of 564 GETs answered, 70 of them stale
+    0.436s  reads at R=2 from {n4,n5}: 0 of 564 GETs answered, 0 of them stale
+    0.436s  reads at R=2 from {n1,n2,n3}: 425 of 564 GETs answered, 0 of them stale
+    0.447s  heal, restart n4 with an empty store: 709 of 1000 written events differ across their owners; roots differ on 7 of 10 pairs
+    0.566s  round 1: roots differ on 6 of 10 pairs
+    0.591s  round 2: roots differ on 5 of 10 pairs
+    0.615s  round 3: roots differ on 4 of 10 pairs
+    0.634s  round 4: roots differ on 4 of 10 pairs
+    0.666s  round 5: roots differ on 6 of 10 pairs
+    0.683s  round 6: every node sees every node alive
+    0.695s  round 6: roots differ on 3 of 10 pairs
+    0.723s  round 7: roots differ on 0 of 10 pairs
+    0.723s  roots match on all 10 pairs after 7 rounds, 0.183s
+    0.810s  verify: 564 acknowledged writes, 0 lost, 0 under-replicated; 410 of 436 failed writes landed anyway
+
+  seed           split  crash  acked  failed  divergent at heal  pairs differing  rounds  converge s  all alive  lost
+     7  n4,n5|n1,n2,n3     n4    564     436                709             7/10       7       0.183          6     0
+
+1 runs: convergence p50 0.183s p99 0.183s (rounds back to back), p50 7 p99 7 rounds; every node sees every node alive after p50 6 p99 6 rounds
+divergence at heal: p50 709, max 709 events whose owners differ
+lost acknowledged writes: 0 of 564 (under-replicated: 0, not converged: 0 runs)
+
+reads during the split (every acknowledged write read once from each side, before the heal; stale = older than the acknowledged write or not found):
+  R                side  GETs  answered  answered %  stale  stale % of answered
+  1     2 nodes {n4,n5}   564       381        67.6    124                 32.5
+  1  3 nodes {n1,n2,n3}   564       564       100.0     70                 12.4
+  1                 all  1128       945        83.8    194                 20.5
+  2     2 nodes {n4,n5}   564         0         0.0      0                    -
+  2  3 nodes {n1,n2,n3}   564       425        75.4      0                  0.0
+  2                 all  1128       425        37.7      0                  0.0

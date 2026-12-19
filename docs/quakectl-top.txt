@@ -1,0 +1,52 @@
+# 5-node docker compose cluster (N=3 W=2 R=2), started empty; the first
+# 1,000 events of the USGS January 2024 M2.5+ query, in origin-time order
+$ quakectl replay -wait 60s -count 500
+replay events 1-500 of 1000 (origin 2024-01-01 00:03Z to 2024-01-07 18:46Z) through n1,n2,n3,n4,n5: 500 acknowledged, 0 failed, 0.38s
+$ docker compose stop n5
+$ sleep 5
+$ quakectl replay -from 500 -count 250 -through n1,n2,n3,n4
+replay events 501-750 of 1000 (origin 2024-01-07 19:19Z to 2024-01-12 10:45Z) through n1,n2,n3,n4: 250 acknowledged, 0 failed, 0.25s
+$ quakectl top -n 1
+quake-mesh top  2026-12-19 14:04:35Z  ring v1 (from n1)  N=3 W=2 R=2
+
+RING OWNERSHIP  primary tiles of 64,800; owned = tiles held as one of N replicas
+  n1   ██████████████████████████████  15,145  23.4%   owned  38,127
+  n2   ███████████████████████████░░░  13,560  20.9%   owned  37,889
+  n3   ████████████████████████░░░░░░  11,952  18.4%   owned  36,496
+  n4   ████████████████████████░░░░░░  12,042  18.6%   owned  38,785
+  n5   ████████████████████████░░░░░░  12,101  18.7%   owned  43,103
+
+NODES
+  node state      events   lag  address
+  n1   alive         483     0  http://localhost:7001
+  n2   alive         384     0  http://localhost:7002
+  n3   alive         453     0  http://localhost:7003
+  n4   alive         408     0  http://localhost:7004
+  n5   dead            -   170  http://localhost:7005  (dial tcp [::1]:7005: connect: connection refused)
+
+MERKLE  6/10 pairs agree; no answer: n1-n5 n2-n5 n3-n5 n4-n5
+lag = writes acknowledged by the cluster that the node has not received (hints other nodes hold for it)
+
+$ docker compose start n5
+$ quakectl replay -from 750
+replay events 751-1000 of 1000 (origin 2024-01-12 10:58Z to 2024-01-16 15:36Z) through n1,n2,n3,n4,n5: 250 acknowledged, 0 failed, 0.19s
+$ quakectl top -n 1   # polled once a second; this frame came 4s after the replay ended
+quake-mesh top  2026-12-19 14:04:40Z  ring v1 (from n1)  N=3 W=2 R=2
+
+RING OWNERSHIP  primary tiles of 64,800; owned = tiles held as one of N replicas
+  n1   ██████████████████████████████  15,145  23.4%   owned  38,127
+  n2   ███████████████████████████░░░  13,560  20.9%   owned  37,889
+  n3   ████████████████████████░░░░░░  11,952  18.4%   owned  36,496
+  n4   ████████████████████████░░░░░░  12,042  18.6%   owned  38,785
+  n5   ████████████████████████░░░░░░  12,101  18.7%   owned  43,103
+
+NODES
+  node state      events   lag  address
+  n1   alive         626     0  http://localhost:7001
+  n2   alive         543     0  http://localhost:7002
+  n3   alive         590     0  http://localhost:7003
+  n4   alive         556     0  http://localhost:7004
+  n5   alive         685     0  http://localhost:7005
+
+MERKLE  10/10 pairs agree
+lag = writes acknowledged by the cluster that the node has not received (hints other nodes hold for it)
