@@ -192,6 +192,17 @@ func join(ids []string) string {
 	return string(b)
 }
 
+// Reset drops every record and alias, as a node that keeps its store in
+// memory loses it when its process crashes.
+func (s *Store) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records = map[string]Record{}
+	s.alias = map[string]string{}
+	s.tiles = map[ingest.Tile]map[string]bool{}
+	s.merged = 0
+}
+
 // DropTile removes every record in tile, with the aliases that resolve to
 // them, and returns how many records it removed. A node calls it for a tile
 // it no longer owns once the new owners hold the records.

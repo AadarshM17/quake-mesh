@@ -38,3 +38,15 @@ func TestMean(t *testing.T) {
 		t.Fatal("empty input")
 	}
 }
+
+func TestPercentileInt(t *testing.T) {
+	xs := []int{7, 3, 10, 1, 9, 2, 8, 4, 6, 5}
+	for p, want := range map[float64]int{50: 5, 99: 10, 0: 1} {
+		if got := PercentileInt(xs, p); got != want {
+			t.Errorf("p%v = %d, want %d", p, got, want)
+		}
+	}
+	if PercentileInt(nil, 50) != 0 {
+		t.Error("empty slice must give 0")
+	}
+}
