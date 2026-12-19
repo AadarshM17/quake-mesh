@@ -163,3 +163,31 @@ func BenchmarkPut(b *testing.B) {
 		s.Put(r)
 	}
 }
+
+func TestDropTile(t *testing.T) {
+	s := New()
+	a := ingest.Tile("19_-156")
+	b := ingest.Tile("37_137")
+	s.Put(Record{Event: ingest.Event{ID: "hv1", IDs: []string{"hv1", "us1"}, Tile: a, Updated: 2}, Origin: "n1"})
+	s.Put(Record{Event: ingest.Event{ID: "hv2", Tile: a, Updated: 1}, Origin: "n1"})
+	s.Put(Record{Event: ingest.Event{ID: "jp1", Tile: b, Updated: 1}, Origin: "n1"})
+	if got := s.DropTile(a); got != 2 {
+		t.Fatalf("dropped %d, want 2", got)
+	}
+	if _, ok := s.Get("us1"); ok {
+		t.Fatal("alias us1 still resolves")
+	}
+	if len(s.Tile(a)) != 0 {
+		t.Fatal("tile a not empty")
+	}
+	if st := s.Stats(); st != (Stats{Events: 1, Tiles: 1, Aliases: 0}) {
+		t.Fatalf("stats %+v", st)
+	}
+	if s.DropTile(a) != 0 {
+		t.Fatal("second drop removed records")
+	}
+	// The id can be stored again.
+	if !s.Put(Record{Event: ingest.Event{ID: "us1", Tile: a, Updated: 1}, Origin: "n2"}) {
+		t.Fatal("re-put after drop")
+	}
+}

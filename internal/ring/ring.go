@@ -134,3 +134,45 @@ func (r *Ring) Primary(key string) string {
 	}
 	return o[0]
 }
+
+// Clone returns an independent copy of the ring, for example to compare
+// ownership before and after a membership change.
+func (r *Ring) Clone() *Ring {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	c := &Ring{vnodes: r.vnodes, nodes: make(map[string]bool, len(r.nodes))}
+	for n := range r.nodes {
+		c.nodes[n] = true
+	}
+	c.points = append([]point(nil), r.points...)
+	return c
+}
+
+// SetMembers replaces the member list in one step and returns the members
+// it added and removed, each sorted.
+func (r *Ring) SetMembers(members []string) (added, removed []string) {
+	want := make(map[string]bool, len(members))
+	for _, m := range members {
+		want[m] = true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for m := range want {
+		if !r.nodes[m] {
+			added = append(added, m)
+		}
+	}
+	for m := range r.nodes {
+		if !want[m] {
+			removed = append(removed, m)
+		}
+	}
+	if len(added) == 0 && len(removed) == 0 {
+		return nil, nil
+	}
+	sort.Strings(added)
+	sort.Strings(removed)
+	r.nodes = want
+	r.rebuild()
+	return added, removed
+}

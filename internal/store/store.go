@@ -191,3 +191,26 @@ func join(ids []string) string {
 	}
 	return string(b)
 }
+
+// DropTile removes every record in tile, with the aliases that resolve to
+// them, and returns how many records it removed. A node calls it for a tile
+// it no longer owns once the new owners hold the records.
+func (s *Store) DropTile(t ingest.Tile) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := s.tiles[t]
+	n := 0
+	for c := range ids {
+		r := s.records[c]
+		for _, id := range r.Event.IDs {
+			if s.alias[id] == c {
+				delete(s.alias, id)
+			}
+		}
+		delete(s.alias, c)
+		delete(s.records, c)
+		n++
+	}
+	delete(s.tiles, t)
+	return n
+}
