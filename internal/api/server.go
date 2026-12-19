@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/AadarshM17/quake-mesh/internal/antientropy"
 	"github.com/AadarshM17/quake-mesh/internal/gossip"
@@ -38,6 +40,9 @@ type Server struct {
 	// totals.
 	Rebalance *rebalance.Rebalancer
 	Log       *slog.Logger
+
+	metricsOnce sync.Once
+	metrics     *metrics
 }
 
 // Status is the body of GET /cluster/status.
@@ -66,7 +71,8 @@ type Status struct {
 	Rebalance *rebalance.Stats `json:"rebalance,omitempty"`
 }
 
-// Handler returns the routing table.
+// Handler returns the routing table, wrapped so /metrics counts every
+// request.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT /events/{id}", s.putEvent)
@@ -74,13 +80,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /replica/events/{id}", s.putReplica)
 	mux.HandleFunc("GET /replica/events/{id}", s.getReplica)
 	mux.HandleFunc("GET /tiles/{tile}/events", s.tileEvents)
+	mux.HandleFunc("GET /query", s.query)
+	mux.HandleFunc("GET /replica/query", s.queryReplica)
+	mux.HandleFunc("GET /metrics", s.metricsPage)
 	mux.HandleFunc("GET /cluster/status", s.status)
 	mux.HandleFunc("GET /merkle/{peer}", s.merkleRoot)
 	mux.HandleFunc("GET /merkle/{peer}/children", s.merkleChildren)
 	mux.HandleFunc("GET /merkle/{peer}/leaves", s.merkleLeaves)
 	mux.HandleFunc("POST /gossip/ping", s.gossipPing)
 	mux.HandleFunc("POST /gossip/ping-req", s.gossipPingReq)
-	return mux
+	return s.count(mux)
 }
 
 func (s *Server) putEvent(w http.ResponseWriter, r *http.Request) {
@@ -105,7 +114,7 @@ func (s *Server) putEvent(w http.ResponseWriter, r *http.Request) {
 	ev.IDs = ingest.NormaliseIDs(strings.Join(ev.IDs, ","), ev.ID)
 	res, err := s.Coord.Write(r.Context(), store.Record{Event: ev, Origin: s.Coord.Self})
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, "write", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -117,18 +126,13 @@ func (s *Server) getEvent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "tile query parameter is required")
 		return
 	}
-	rq := 0
-	if v := r.URL.Query().Get("r"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > s.Coord.Config.N {
-			writeErr(w, http.StatusBadRequest, fmt.Sprintf("r must be a read quorum from 1 to %d", s.Coord.Config.N))
-			return
-		}
-		rq = n
+	rq, ok := s.readQuorum(w, r)
+	if !ok {
+		return
 	}
 	res, err := s.Coord.ReadQuorum(r.Context(), tile, r.PathValue("id"), rq)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, "read", err)
 		return
 	}
 	if !res.Found {
@@ -136,6 +140,90 @@ func (s *Server) getEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// readQuorum parses the optional r query parameter; 0 means the node's R.
+func (s *Server) readQuorum(w http.ResponseWriter, r *http.Request) (int, bool) {
+	v := r.URL.Query().Get("r")
+	if v == "" {
+		return 0, true
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > s.Coord.Config.N {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("r must be a read quorum from 1 to %d", s.Coord.Config.N))
+		return 0, false
+	}
+	return n, true
+}
+
+// QueryResponse is the body of GET /query.
+type QueryResponse struct {
+	BBox   string   `json:"bbox"`
+	MinMag *float64 `json:"minmag"` // null when the request set none
+	Count  int      `json:"count"`
+	replicate.QueryResult
+}
+
+// query answers GET /query?bbox=minLon,minLat,maxLon,maxLat&minmag=&r=
+// with the events in the box, gathered from the owners of every tile it
+// covers. minmag and r are optional.
+func (s *Server) query(w http.ResponseWriter, r *http.Request) {
+	b, ok := bboxParam(w, r)
+	if !ok {
+		return
+	}
+	var minMag *float64
+	if v := r.URL.Query().Get("minmag"); v != "" {
+		m, err := strconv.ParseFloat(v, 64)
+		if err != nil || math.IsNaN(m) || math.IsInf(m, 0) {
+			writeErr(w, http.StatusBadRequest, "minmag must be a number")
+			return
+		}
+		minMag = &m
+	}
+	rq, ok := s.readQuorum(w, r)
+	if !ok {
+		return
+	}
+	res, err := s.Coord.Query(r.Context(), b, minMag, rq)
+	if err != nil {
+		s.fail(w, "query", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, QueryResponse{BBox: b.String(), MinMag: minMag, Count: len(res.Events), QueryResult: res})
+}
+
+// ReplicaQuery is the body of GET /replica/query: every record this node
+// holds in the tiles the box covers, unfiltered.
+type ReplicaQuery struct {
+	Node    string         `json:"node"`
+	Records []store.Record `json:"records"`
+}
+
+func (s *Server) queryReplica(w http.ResponseWriter, r *http.Request) {
+	b, ok := bboxParam(w, r)
+	if !ok {
+		return
+	}
+	recs := s.Coord.Local.InTiles(b.TileSet())
+	if recs == nil {
+		recs = []store.Record{}
+	}
+	writeJSON(w, http.StatusOK, ReplicaQuery{Node: s.Coord.Self, Records: recs})
+}
+
+func bboxParam(w http.ResponseWriter, r *http.Request) (ingest.BBox, bool) {
+	v := r.URL.Query().Get("bbox")
+	if v == "" {
+		writeErr(w, http.StatusBadRequest, "bbox query parameter is required (minLon,minLat,maxLon,maxLat)")
+		return ingest.BBox{}, false
+	}
+	b, err := ingest.ParseBBox(v)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return ingest.BBox{}, false
+	}
+	return b, true
 }
 
 func (s *Server) putReplica(w http.ResponseWriter, r *http.Request) {
@@ -335,11 +423,14 @@ func (s *Server) aeFail(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *Server) fail(w http.ResponseWriter, err error) {
+// fail answers a client operation (op is read, write or query) that
+// returned err.
+func (s *Server) fail(w http.ResponseWriter, op string, err error) {
 	if s.Log != nil {
-		s.Log.Warn("request failed", "node", s.Coord.Self, "err", err)
+		s.Log.Warn("request failed", "node", s.Coord.Self, "op", op, "err", err)
 	}
 	if errors.Is(err, replicate.ErrQuorum) {
+		s.m().quorumFailure(op)
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}

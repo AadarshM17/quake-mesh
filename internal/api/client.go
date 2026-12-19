@@ -57,9 +57,10 @@ func (c *Client) addr(node string) (string, error) {
 }
 
 var (
-	_ replicate.Transport = (*Client)(nil)
-	_ antientropy.Peer    = (*Client)(nil)
-	_ gossip.Transport    = (*Client)(nil)
+	_ replicate.Transport   = (*Client)(nil)
+	_ antientropy.Peer      = (*Client)(nil)
+	_ gossip.Transport      = (*Client)(nil)
+	_ replicate.TileQuerier = (*Client)(nil)
 )
 
 // Ping sends a gossip ping to node (POST /gossip/ping) and returns its ack.
@@ -109,6 +110,30 @@ func (c *Client) GetReplica(ctx context.Context, node, id string) (store.Record,
 		return store.Record{}, false, err
 	}
 	return r, true, nil
+}
+
+// QueryReplica fetches every record node holds in the tiles box b covers
+// (GET /replica/query).
+func (c *Client) QueryReplica(ctx context.Context, node string, b ingest.BBox) ([]store.Record, error) {
+	base, err := c.addr(node)
+	if err != nil {
+		return nil, err
+	}
+	var out ReplicaQuery
+	_, err = c.do(ctx, http.MethodGet, base+"/replica/query?bbox="+url.QueryEscape(b.String()), nil, &out)
+	return out.Records, err
+}
+
+// Query asks the node at base for the events in box b with magnitude at
+// least *minMag (GET /query); a nil minMag sets no minimum.
+func (c *Client) Query(ctx context.Context, base string, b ingest.BBox, minMag *float64) (QueryResponse, error) {
+	var res QueryResponse
+	u := base + "/query?bbox=" + url.QueryEscape(b.String())
+	if minMag != nil {
+		u += "&minmag=" + strconv.FormatFloat(*minMag, 'f', -1, 64)
+	}
+	_, err := c.do(ctx, http.MethodGet, u, nil, &res)
+	return res, err
 }
 
 // Root fetches node's Merkle tree summary for the tiles it shares with

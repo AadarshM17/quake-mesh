@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/AadarshM17/quake-mesh/internal/ingest"
@@ -208,5 +209,26 @@ func TestResetForgetsEverything(t *testing.T) {
 	}
 	if !s.Put(rec("us1", 100, "n1")) {
 		t.Fatal("put after reset must apply")
+	}
+}
+
+func TestInTiles(t *testing.T) {
+	s := New()
+	for _, e := range []struct {
+		id   string
+		tile ingest.Tile
+	}{{"b", "37_137"}, {"a", "37_137"}, {"c", "-23_179"}, {"d", "0_0"}} {
+		s.Put(Record{Event: ingest.Event{ID: e.id, Updated: 1, Tile: e.tile}, Origin: "n1"})
+	}
+	got := s.InTiles(map[ingest.Tile]bool{"37_137": true, "-23_179": true, "5_5": true})
+	var ids []string
+	for _, r := range got {
+		ids = append(ids, r.Event.ID)
+	}
+	if strings.Join(ids, ",") != "a,b,c" {
+		t.Fatalf("InTiles = %v, want a,b,c", ids)
+	}
+	if got := s.InTiles(map[ingest.Tile]bool{"5_5": true}); len(got) != 0 {
+		t.Fatalf("empty tile returned %v", got)
 	}
 }
