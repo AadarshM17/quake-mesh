@@ -6,8 +6,9 @@ consistent-hash ring, copy every write to N replicas over a JSON/HTTP API, and
 answer reads with a read quorum.
 
 This is the foundation of the project plus a seeded fault injector, hinted
-handoff, read repair, Merkle-tree anti-entropy and property tests of the
-store merge. Gossip membership and the `quakectl chaos` scenarios
+handoff, read repair, Merkle-tree anti-entropy, property tests of the
+store merge and SWIM-style gossip membership with failure detection. Ring
+rebalancing on membership change and the `quakectl chaos` scenarios
 described in [docs/DESIGN.md](docs/DESIGN.md) are not built yet;
 [docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
 
@@ -79,11 +80,12 @@ flowchart LR
 | `internal/ring` | Consistent-hash ring with virtual nodes |
 | `internal/store` | Per-node LWW store with id-alias merging and a tile index |
 | `internal/replicate` | Quorum write fan-out and quorum reads over a `Transport` interface; bounded hinted handoff; read repair |
+| `internal/gossip` | SWIM-style membership: round-robin probes, ping-req through helpers, suspect and dead states with incarnation numbers, refutation and rejoin |
 | `internal/antientropy` | Merkle tree per pair of co-replicas over their shared tiles; top-down comparison and transfer of only the differing records |
 | `internal/api` | Node HTTP routes and the client nodes use to call each other |
 | `internal/cluster` | Start N nodes in one process, each on its own loopback port |
 | `internal/replay` | Feed events in origin-time order through each tile's primary |
-| `internal/chaos` | Seeded fault-injecting `Transport`: drop, delay, reorder, partition, crash and restart |
+| `internal/chaos` | Seeded fault-injecting `Transport` for replica and gossip messages: drop, delay, reorder, partition, crash and restart |
 | `internal/stats` | Nearest-rank percentiles for the measurements |
 | `cmd/quakectl` | `run` (replay and verify) and `bench` (latency) |
 
@@ -96,10 +98,12 @@ Node API:
 | `PUT /replica/events/{id}` | Store a record in this node only (called by coordinators). |
 | `GET /replica/events/{id}` | Read this node's local copy. |
 | `GET /tiles/{tile}/events` | This node's local records for one tile. |
-| `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for, hint counters (`pending`, `max`, `stored`, `delivered`, `dropped`, `byTarget`) and read-repair counters (`reads`, `repaired`, `failed`) and anti-entropy counters (`syncs`, `equal`, `roundTrips`, `tiles`, `pulled`, `pushed`, `failed`). |
+| `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for, hint counters (`pending`, `max`, `stored`, `delivered`, `dropped`, `byTarget`) and read-repair counters (`reads`, `repaired`, `failed`), anti-entropy counters (`syncs`, `equal`, `roundTrips`, `tiles`, `pulled`, `pushed`, `failed`), the gossip `membership` list (`id`, `state`, `incarnation`) and gossip counters (`rounds`, `pings`, `acks`, `pingReqs`, `suspected`, `declared`, `refuted`, `reconnects`). |
 | `GET /merkle/{peer}` | Root hash, height and leaf count of this node's tree over the tiles it shares with `peer`. 404 if `peer` is not a member. |
 | `GET /merkle/{peer}/children?level=L&i=a,b` | Child hashes of tree nodes `a`, `b` at level `L` (leaves are level 0; up to 256 indexes). |
 | `GET /merkle/{peer}/leaves?i=a,b` | The tiles at leaf indexes `a`, `b` and the `(id, updated, origin)` digests this node holds in each. |
+| `POST /gossip/ping` | Body `{from, members}`. Merges the sender's member list and acks with this node's list. |
+| `POST /gossip/ping-req?target=T` | Same body. Pings `T` for the sender and acks with this node's list; 504 if `T` does not answer. |
 
 ## Results
 
@@ -317,6 +321,62 @@ The plain `quakectl run` printed the same last line: the cluster ends in
 the same records, alias lists and 963 aliases either way.
 `TestRunDerivedEndsInPlainState` checks the full hash.
 
+### Gossip membership
+
+`internal/gossip` is a simplified SWIM failure detector. Each round a node
+probes one member, walking a seeded random permutation of the members it
+does not believe dead (each is probed once per pass). If the direct
+`POST /gossip/ping` fails, it asks up to 2 other alive members to
+`POST /gossip/ping-req` the target. If no ack comes back, the target is
+suspect; a suspect not refuted within 3 of the suspecting node's rounds is
+dead. Every ping and ack carries the sender's whole member list. A newer
+incarnation always wins, and at the same incarnation dead beats suspect
+beats alive. Only a member raises its own incarnation: it does so when it
+hears it is suspect or dead, which is how a live node refutes a false
+suspicion and how a restarted node, back at incarnation 0 with a blank
+view, rejoins. Every 5 rounds a node also pings one member it holds dead,
+so a node that comes back is found even if it never pings first. A
+`testing/quick` test checks that merging member lists is commutative,
+associative and idempotent (2,000 cases each).
+
+Gossip traffic goes through `chaos.Net.Gossip`, so crashes, partitions and
+drops apply to it. Rounds are driven by the test (each live node ticks once
+per cluster round, n1 first) or by `cluster.Local.StartGossip(every)` on
+timers.
+
+`go test -count=1 -v -run Gossip ./internal/chaos`, 5-node HTTP cluster, 10
+healthy rounds, then n3 crashed until every live node had it dead, then
+restarted with a blank gossip state. Seeds 1 to 20, rounds counted from the
+crash and from the restart:
+
+| | 1 round | 2 rounds | 3 rounds | 4 rounds | 5 rounds | 6 rounds | 7 rounds |
+|---|---|---|---|---|---|---|---|
+| first node has n3 suspect | 11 seeds | 8 | | 1 | | | |
+| all 4 live nodes have n3 dead | | | | 4 | 10 | 5 | 1 |
+| all 5 nodes have n3 alive again | 4 | | 14 | 2 | | | |
+
+So a crashed node was suspect within 4 rounds and dead everywhere within 7,
+and the restarted node was alive everywhere, at incarnation 1 over the dead
+entry's 0, within 4 rounds. The test asserts those bounds for every seed
+and that no other member was ever suspected; it runs the same with `-race`,
+and the same seed gives the same numbers and the same message log. A round
+by round view for seed 7 (n3 as seen by each live node):
+
+```
+r1 n1:alive n2:alive n4:alive n5:alive
+r2 n1:alive n2:alive n4:alive n5:alive
+r3 n1:alive n2:alive n4:alive n5:alive
+r4 n1:suspect n2:suspect n4:suspect n5:suspect
+r5 n1:suspect n2:suspect n4:suspect n5:suspect
+r6 n1:suspect n2:suspect n4:suspect n5:suspect
+r7 n1:dead n2:dead n4:dead n5:dead
+```
+
+With 10% of gossip messages dropped and nobody crashed (seeds 1 to 10, 50
+rounds each), live nodes were suspected 8 times, refuted 8 times and never
+declared dead. Turning refutation off makes the rejoin part of the test
+fail on seed 1.
+
 ## How to run
 
 Needs Go 1.22 or newer. No other dependencies.
@@ -359,8 +419,14 @@ CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
 - A hint is stored on any failed put, including a timeout where the replica
   did store the record; redelivery is then a harmless duplicate. Writes that
   missed W are hinted too, so a failed client write can still land later.
-- Membership is static. The ring is built once from the node list; there is no
-  gossip or failure detection yet.
+- Gossip membership is not used for placement yet: the ring is built once
+  from the node list, and coordinators still send to dead owners (hinted
+  handoff covers them). The membership list is fixed at start; there is no
+  join of a node the others have never heard of.
+- Gossip rounds are counted per node, not in wall-clock time, and every
+  message carries the whole member list, which is fine for 5 nodes but not
+  for hundreds. The detection bounds above are measured for 5 nodes with
+  the default settings, not derived.
 - Reads need the tile. If USGS moves an event across a tile boundary in a
   revision, the old copy stays on the old tile's replicas.
 - Id-alias merging only happens on nodes that hold both records, so two
