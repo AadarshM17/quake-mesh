@@ -34,6 +34,9 @@ jobs:
       - name: test (race detector)
         run: go test -race -count=1 ./...
 
+      - name: test (no race detector, includes the 50-seed chaos run)
+        run: go test -count=1 ./cmd/quakectl -run Chaos
+
       - name: fuzz the GeoJSON parser (20s)
         run: go test ./internal/ingest -run '^$' -fuzz FuzzParseFeature -fuzztime 20s
 
@@ -42,6 +45,9 @@ jobs:
 
       - name: replay with derived older versions
         run: go run ./cmd/quakectl run -derived
+
+      - name: chaos, seed 7 timeline (2/3 split, one crash)
+        run: go run ./cmd/quakectl chaos --seed 7 --partition 2/3
 
       - name: benchmark (one round)
         run: go run ./cmd/quakectl bench -rounds 1

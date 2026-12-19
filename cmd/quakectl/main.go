@@ -2,6 +2,7 @@
 //
 //	quakectl run   [flags]   replay a USGS extract into an in-process cluster and verify it
 //	quakectl bench [flags]   measure quorum write and read latency over HTTP
+//	quakectl chaos [flags]   run seeded partition, heal and crash scenarios
 package main
 
 import (
@@ -31,6 +32,9 @@ func dispatch(args []string, out io.Writer) error {
 	case "bench":
 		_, err := benchCmd(args[1:], out)
 		return err
+	case "chaos":
+		_, err := chaosCmd(args[1:], out)
+		return err
 	case "help", "-h", "--help":
 		usage(out)
 		return nil
@@ -46,5 +50,6 @@ func usage(w io.Writer) {
 commands:
   run     replay a USGS extract into an in-process cluster and verify it
   bench   measure quorum write and read latency over HTTP
+  chaos   run seeded partition, heal and crash scenarios and measure convergence
 `)
 }
