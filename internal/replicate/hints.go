@@ -166,3 +166,15 @@ func (c *Coordinator) RunHandoff(ctx context.Context, interval time.Duration) {
 		}
 	}
 }
+
+// Forget drops every pending hint for target and returns how many it
+// dropped. It is for a node that left the ring: its tiles were handed to
+// the new owners, so the hints have nowhere useful to go.
+func (h *Hints) Forget(target string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := len(h.pending[target])
+	delete(h.pending, target)
+	h.size -= n
+	return n
+}

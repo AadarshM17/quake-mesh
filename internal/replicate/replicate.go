@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/AadarshM17/quake-mesh/internal/ingest"
@@ -58,6 +59,8 @@ type Coordinator struct {
 	// newest record is pushed to replicas that replied with an older or
 	// missing copy.
 	Repair *ReadRepair
+	// Gate, if set, makes ring changes wait for writes in flight.
+	Gate *Gate
 }
 
 // WriteResult reports how a write went.
@@ -115,17 +118,27 @@ func (c *Coordinator) get(ctx context.Context, node, id string) (store.Record, b
 // Write sends r to every owner of its tile and returns once W have stored
 // it. Writes to the remaining owners carry on in the background and are not
 // cancelled when ctx is. Each owner that fails gets a hint when c.Hints is
-// set, whether or not the write reached its quorum.
+// set, whether or not the write reached its quorum. With c.Gate set, the
+// write holds the gate until all of its puts have finished.
 func (c *Coordinator) Write(ctx context.Context, r store.Record) (WriteResult, error) {
+	release := c.Gate.enter()
 	owners, err := c.owners(r.Event.Tile, c.Config.W)
 	res := WriteResult{Replicas: owners}
 	if err != nil {
+		release()
 		return res, err
 	}
 	bg := context.WithoutCancel(ctx)
 	ch := make(chan reply, len(owners)) // buffered: late replies never block
+	var puts sync.WaitGroup
+	puts.Add(len(owners))
+	go func() {
+		puts.Wait()
+		release()
+	}()
 	for _, n := range owners {
 		go func(n string) {
+			defer puts.Done()
 			err := c.put(bg, n, r)
 			if err != nil && c.Hints != nil {
 				c.Hints.Add(n, r)

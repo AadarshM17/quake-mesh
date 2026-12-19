@@ -17,6 +17,7 @@ import (
 	"github.com/AadarshM17/quake-mesh/internal/antientropy"
 	"github.com/AadarshM17/quake-mesh/internal/gossip"
 	"github.com/AadarshM17/quake-mesh/internal/ingest"
+	"github.com/AadarshM17/quake-mesh/internal/rebalance"
 	"github.com/AadarshM17/quake-mesh/internal/replicate"
 	"github.com/AadarshM17/quake-mesh/internal/store"
 )
@@ -32,7 +33,10 @@ type Server struct {
 	AE *antientropy.Node
 	// Gossip, if set, answers membership pings and ping-reqs.
 	Gossip *gossip.Node
-	Log    *slog.Logger
+	// Rebalance, if set, is the ring's rebalancer; status reports its
+	// totals.
+	Rebalance *rebalance.Rebalancer
+	Log       *slog.Logger
 }
 
 // Status is the body of GET /cluster/status.
@@ -55,6 +59,10 @@ type Status struct {
 	// incarnation. Absent when gossip is off.
 	Membership []gossip.Member `json:"membership,omitempty"`
 	Gossip     *gossip.Stats   `json:"gossip,omitempty"`
+	// Rebalance totals the ring changes applied so far: tiles whose owner
+	// set changed, records handed off, failed sends and records dropped
+	// by nodes that lost a tile. Absent without a rebalancer.
+	Rebalance *rebalance.Stats `json:"rebalance,omitempty"`
 }
 
 // Handler returns the routing table.
@@ -181,6 +189,10 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 		st.Membership = s.Gossip.Members()
 		gs := s.Gossip.Stats()
 		st.Gossip = &gs
+	}
+	if s.Rebalance != nil {
+		rs := s.Rebalance.Stats()
+		st.Rebalance = &rs
 	}
 	writeJSON(w, http.StatusOK, st)
 }

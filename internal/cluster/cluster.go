@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/AadarshM17/quake-mesh/internal/antientropy"
 	"github.com/AadarshM17/quake-mesh/internal/api"
 	"github.com/AadarshM17/quake-mesh/internal/gossip"
+	"github.com/AadarshM17/quake-mesh/internal/rebalance"
 	"github.com/AadarshM17/quake-mesh/internal/replicate"
 	"github.com/AadarshM17/quake-mesh/internal/ring"
 	"github.com/AadarshM17/quake-mesh/internal/store"
@@ -67,8 +69,15 @@ type Local struct {
 	Nodes  []*Node
 	Ring   *ring.Ring
 	Client *api.Client
-	bg     context.Context
-	stop   context.CancelFunc
+	// Gate is shared by every coordinator, so a ring change waits for
+	// writes routed by the old ring.
+	Gate *replicate.Gate
+	// Rebalancer applies membership changes to Ring and hands off tiles.
+	Rebalancer *rebalance.Rebalancer
+	opts       Options
+	mu         sync.RWMutex // guards Nodes while AddNode runs
+	bg         context.Context
+	stop       context.CancelFunc
 }
 
 // Start launches the cluster. Call Close when done.
@@ -98,38 +107,94 @@ func Start(opts Options) (*Local, error) {
 		opts.HandoffInterval = DefaultHandoffInterval
 	}
 	bg, stop := context.WithCancel(context.Background())
-	l := &Local{Ring: ring.New(opts.VNodes, ids...), Client: api.NewClient(hc, nil), bg: bg, stop: stop}
+	rg := ring.New(opts.VNodes, ids...)
+	gate := &replicate.Gate{}
+	l := &Local{Ring: rg, Client: api.NewClient(hc, nil), Gate: gate, opts: opts, bg: bg, stop: stop,
+		Rebalancer: &rebalance.Rebalancer{Ring: rg, N: opts.Config.N, Gate: gate, Timeout: opts.Config.Timeout}}
 	for _, id := range ids {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
+		if _, err := l.startNode(id, ids); err != nil {
 			l.Close()
 			return nil, err
 		}
-		n := &Node{ID: id, URL: "http://" + ln.Addr().String(), Store: store.New()}
-		var tr replicate.Transport = l.Client
-		if opts.WrapTransport != nil {
-			tr = opts.WrapTransport(id, tr)
-		}
-		n.Coord = &replicate.Coordinator{Self: id, Ring: l.Ring, Local: n.Store, Transport: tr, Config: opts.Config,
-			Hints: replicate.NewHints(opts.MaxHints)}
-		if !opts.NoReadRepair {
-			n.Coord.Repair = replicate.NewReadRepair()
-		}
-		n.AE = &antientropy.Node{Self: id, Ring: l.Ring, N: opts.Config.N, Local: n.Store}
-		var gt gossip.Transport = l.Client
-		if opts.WrapGossip != nil {
-			gt = opts.WrapGossip(id, gt)
-		}
-		n.Gossip = gossip.New(id, ids, gt, opts.Gossip)
-		n.srv = &http.Server{Handler: (&api.Server{Coord: n.Coord, AE: n.AE, Gossip: n.Gossip}).Handler(), ReadHeaderTimeout: 5 * time.Second}
-		l.Client.SetPeer(id, n.URL)
-		l.Nodes = append(l.Nodes, n)
-		go func() { _ = n.srv.Serve(ln) }()
-		if opts.HandoffInterval > 0 {
-			go n.Coord.RunHandoff(bg, opts.HandoffInterval)
-		}
 	}
 	return l, nil
+}
+
+// startNode starts one member whose gossip begins with peers.
+func (l *Local) startNode(id string, peers []string) (*Node, error) {
+	opts := l.opts
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	n := &Node{ID: id, URL: "http://" + ln.Addr().String(), Store: store.New()}
+	var tr replicate.Transport = l.Client
+	if opts.WrapTransport != nil {
+		tr = opts.WrapTransport(id, tr)
+	}
+	n.Coord = &replicate.Coordinator{Self: id, Ring: l.Ring, Local: n.Store, Transport: tr, Config: opts.Config,
+		Hints: replicate.NewHints(opts.MaxHints), Gate: l.Gate}
+	if !opts.NoReadRepair {
+		n.Coord.Repair = replicate.NewReadRepair()
+	}
+	n.AE = &antientropy.Node{Self: id, Ring: l.Ring, N: opts.Config.N, Local: n.Store}
+	var gt gossip.Transport = l.Client
+	if opts.WrapGossip != nil {
+		gt = opts.WrapGossip(id, gt)
+	}
+	n.Gossip = gossip.New(id, peers, gt, opts.Gossip)
+	n.srv = &http.Server{Handler: (&api.Server{Coord: n.Coord, AE: n.AE, Gossip: n.Gossip, Rebalance: l.Rebalancer}).Handler(),
+		ReadHeaderTimeout: 5 * time.Second}
+	l.Client.SetPeer(id, n.URL)
+	l.mu.Lock()
+	l.Nodes = append(l.Nodes, n)
+	l.mu.Unlock()
+	go func() { _ = n.srv.Serve(ln) }()
+	if opts.HandoffInterval > 0 {
+		go n.Coord.RunHandoff(l.bg, opts.HandoffInterval)
+	}
+	return n, nil
+}
+
+// AddNode starts a new member, n<k+1> for a cluster of k nodes, with an
+// empty store. It is not on the ring yet: its gossip knows the existing
+// members, they learn of it from its pings, and Rebalance puts it on the
+// ring once the viewing node sees it alive. AddNode must not run
+// concurrently with itself or with Rebalance.
+func (l *Local) AddNode() (*Node, error) {
+	l.mu.RLock()
+	id := fmt.Sprintf("n%d", len(l.Nodes)+1)
+	peers := []string{id}
+	for _, n := range l.Nodes {
+		peers = append(peers, n.ID)
+	}
+	l.mu.RUnlock()
+	return l.startNode(id, peers)
+}
+
+// Rebalance sets the ring to the members node viewer's gossip view holds
+// alive or suspect, and hands off the tiles whose owners changed. Every
+// node on the new ring takes part; a node that left is not asked for
+// anything. The ring is shared by the whole in-process cluster, so one
+// node's view decides it.
+func (l *Local) Rebalance(ctx context.Context, viewer string) (rebalance.Report, error) {
+	v := l.Node(viewer)
+	if v == nil {
+		return rebalance.Report{}, fmt.Errorf("unknown node %q", viewer)
+	}
+	members := rebalance.Members(v.Gossip.Members())
+	var holders []rebalance.Holder
+	l.mu.RLock()
+	nodes := append([]*Node(nil), l.Nodes...)
+	l.mu.RUnlock()
+	for _, n := range nodes {
+		for _, m := range members {
+			if m == n.ID {
+				holders = append(holders, rebalance.Holder{ID: n.ID, Store: n.Store, Transport: n.Coord.Transport, Hints: n.Coord.Hints})
+			}
+		}
+	}
+	return l.Rebalancer.Apply(ctx, members, holders)
 }
 
 // StartAntiEntropy makes every node sync its Merkle trees with each
@@ -151,6 +216,8 @@ func (l *Local) StartGossip(every time.Duration) {
 
 // Node returns the member with the given id, or nil.
 func (l *Local) Node(id string) *Node {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	for _, n := range l.Nodes {
 		if n.ID == id {
 			return n

@@ -126,3 +126,29 @@ func BenchmarkOwners(b *testing.B) {
 		r.Owners(string(tiles[i%len(tiles)]), 3)
 	}
 }
+
+func TestCloneAndSetMembers(t *testing.T) {
+	r := New(128, "n1", "n2", "n3")
+	c := r.Clone()
+	added, removed := r.SetMembers([]string{"n1", "n3", "n4", "n5"})
+	if fmt.Sprint(added, removed) != "[n4 n5] [n2]" {
+		t.Fatalf("added %v removed %v", added, removed)
+	}
+	if fmt.Sprint(r.Members()) != "[n1 n3 n4 n5]" || fmt.Sprint(c.Members()) != "[n1 n2 n3]" {
+		t.Fatalf("ring %v clone %v", r.Members(), c.Members())
+	}
+	// The clone keeps the old ownership.
+	if got, want := c.Owners("19_-156", 3), New(128, "n1", "n2", "n3").Owners("19_-156", 3); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("clone owners %v, want %v", got, want)
+	}
+	// SetMembers gives the same ring as building it from scratch.
+	fresh := New(128, "n5", "n4", "n3", "n1")
+	for _, tile := range ingest.AllTiles()[:2000] {
+		if fmt.Sprint(r.Owners(string(tile), 3)) != fmt.Sprint(fresh.Owners(string(tile), 3)) {
+			t.Fatalf("SetMembers ring differs at %s", tile)
+		}
+	}
+	if a, rm := r.SetMembers([]string{"n5", "n4", "n3", "n1"}); a != nil || rm != nil {
+		t.Fatalf("no-op SetMembers changed %v %v", a, rm)
+	}
+}
