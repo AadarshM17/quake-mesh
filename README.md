@@ -253,6 +253,13 @@ A bug found by the benchmark: the peer client did not drain response bodies,
 so every replica write opened a new TCP connection and the read benchmark ran
 out of local ports. After the fix, `quakectl bench` write p50 went from 1.76 ms
 to 1.03 ms on the same machine. `TestClientReusesConnections` guards it.
+Re-measured on 2026-12-19 by commenting out the drain in
+`internal/api/client.go` and rebuilding: the test then fails with
+`opened 51 connections for 100 sequential requests, want 1`, and two
+`quakectl bench` runs, alternated with two runs of the fixed build, gave a
+quorum write p50 of 1.69 ms and 1.66 ms (3,981 and 4,100 writes/s) against
+1.06 ms and 1.05 ms (6,211 and 6,037 writes/s) with the drain. Read p50 barely
+moved (1.36 ms and 1.32 ms against 1.31 ms and 1.30 ms).
 
 ### The full January 2024 month
 
