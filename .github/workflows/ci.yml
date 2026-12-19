@@ -76,6 +76,9 @@ jobs:
           QUAKEMESH_CLUSTER: http://localhost:7001,http://localhost:7002,http://localhost:7003,http://localhost:7004,http://localhost:7005
         run: go test -count=1 -run TestExternalCluster -v ./cmd/quakectl
 
+      - name: one frame of quakectl top
+        run: go run ./cmd/quakectl top -n 1
+
       - name: node logs
         if: always()
         run: docker compose logs
