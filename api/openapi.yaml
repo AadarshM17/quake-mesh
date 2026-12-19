@@ -653,7 +653,7 @@ components:
             $ref: '#/components/schemas/GossipMember'
     Status:
       type: object
-      required: [node, members, config, store, primaryTiles]
+      required: [node, members, config, store, primaryTiles, ringVersion, ownership]
       properties:
         node:
           type: string
@@ -685,6 +685,24 @@ components:
         primaryTiles:
           type: integer
           description: Tiles this node is primary for, and polls.
+        ringVersion:
+          type: integer
+          description: >-
+            This node's ring version: 1 at start, one more per membership
+            change. Tile counts are cached per version.
+        ownership:
+          type: object
+          description: Tile counts of every ring member, counted on ringVersion.
+          additionalProperties:
+            type: object
+            required: [primary, owned]
+            properties:
+              primary:
+                type: integer
+                description: Tiles the member is first owner of.
+              owned:
+                type: integer
+                description: Tiles the member is one of the N owners of.
         hints:
           type: object
           description: Hinted-handoff queue; absent when the node keeps no hints.

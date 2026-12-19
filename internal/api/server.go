@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +44,7 @@ type Server struct {
 
 	metricsOnce sync.Once
 	metrics     *metrics
+	ownership   ownershipCache
 }
 
 // Status is the body of GET /cluster/status.
@@ -52,6 +54,12 @@ type Status struct {
 	Config       replicate.Config `json:"config"`
 	Store        store.Stats      `json:"store"`
 	PrimaryTiles int              `json:"primaryTiles"` // tiles this node polls
+	// RingVersion is this node's ring version (1 at start, one more per
+	// membership change); Ownership was counted on that version.
+	RingVersion uint64 `json:"ringVersion"`
+	// Ownership is every ring member's tile counts as this node's ring
+	// places them.
+	Ownership map[string]TileShare `json:"ownership"`
 	// Hints counts this node's hinted-handoff queue; absent when the node
 	// keeps no hints.
 	Hints *replicate.HintStats `json:"hints,omitempty"`
@@ -274,18 +282,20 @@ func (s *Server) tileEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
-	primary := 0
-	for _, t := range ingest.AllTiles() {
-		if s.Coord.Ring.Primary(string(t)) == s.Coord.Self {
-			primary++
-		}
+	version, shares := s.ownership.get(s.Coord.Ring, s.Coord.Config.N)
+	members := make([]string, 0, len(shares))
+	for m := range shares {
+		members = append(members, m)
 	}
+	sort.Strings(members)
 	st := Status{
 		Node:         s.Coord.Self,
-		Members:      s.Coord.Ring.Members(),
+		Members:      members,
 		Config:       s.Coord.Config,
 		Store:        s.Coord.Local.Stats(),
-		PrimaryTiles: primary,
+		PrimaryTiles: shares[s.Coord.Self].Primary,
+		RingVersion:  version,
+		Ownership:    shares,
 	}
 	if s.Coord.Hints != nil {
 		hs := s.Coord.Hints.Stats()
