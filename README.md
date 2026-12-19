@@ -6,7 +6,8 @@ consistent-hash ring, copy every write to N replicas over a JSON/HTTP API, and
 answer reads with a read quorum.
 
 This is the foundation of the project plus a seeded fault injector, hinted
-handoff, read repair and Merkle-tree anti-entropy. Gossip membership and the `quakectl chaos` scenarios
+handoff, read repair, Merkle-tree anti-entropy and property tests of the
+store merge. Gossip membership and the `quakectl chaos` scenarios
 described in [docs/DESIGN.md](docs/DESIGN.md) are not built yet;
 [docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
 
@@ -46,7 +47,7 @@ correct event set, and how fast?
   Records that share any id from the USGS `ids` field are folded into one
   record that keeps the newest version and all ids as aliases. The result
   depends only on which records a store has seen, not their order (tested by
-  shuffling the extract five ways).
+  shuffling the extract five ways, and by `testing/quick` properties below).
 
 ## Architecture
 
@@ -272,6 +273,50 @@ n3 crashed for writes 200 to 799 of the extract:
 - With `StartAntiEntropy(50ms)` on all five nodes instead, n3 held all 365
   after 278 ms and 303 ms.
 
+### Merge properties and derived replay
+
+The convergence argument needs the store merge (put every record of one
+store into a copy of another) to be commutative, associative and
+idempotent: then any mix of handoff, read repair and anti-entropy that
+delivers the same records ends in the same state.
+`internal/store/merge_property_test.go` checks the three properties, plus
+"putting the same records in any order gives the same state", with
+`testing/quick`, comparing records, alias table and tile index:
+
+- Random records: 2,000 cases per property. Ids come from a pool of 10, each
+  record lists a random subset of the pool as network ids, and updated times
+  (0 to 4) and origins (3) collide often, so records fold into groups.
+- Real records: 1,000 cases per property drawn from a 40-record window of
+  the extract plus its derived versions (below), and once over the whole
+  pool of 1,620 records split three ways. Every case ends with the 1,000
+  USGS events.
+
+All pass. As a check that the tests can fail: replacing the last tie-break
+in `Newer` with `return false` made the random-record commutativity,
+associativity and order properties fail (idempotence still held), and
+dropping the alias union in `Put` made all four fail within the first few
+cases.
+
+The committed extract holds only the latest revision of each event. `replay.Derive`
+builds **derived** data, not USGS data: for each event whose `ids` field
+names more than one network, one older version per listed id, carrying only
+that id and an updated time 1 s, 2 s, ... before the real one. 299 of the
+1,000 events list more than one id, giving 620 derived versions.
+`quakectl run -derived` replays them just before their real event and says
+so in its output (excerpt):
+
+```
+derived: +620 older single-network versions built from the ids lists (DERIVED, not USGS data)
+replay:  1620 quorum writes in 0.271s (5970 writes/s), 0 failed
+copies:  3000 replica copies (3.00 per event)
+verify:  1000/1000 quorum reads returned the replayed revision
+state:   963 aliases, sha256 d99f4b68efdcb5e3
+```
+
+The plain `quakectl run` printed the same last line: the cluster ends in
+the same records, alias lists and 963 aliases either way.
+`TestRunDerivedEndsInPlainState` checks the full hash.
+
 ## How to run
 
 Needs Go 1.22 or newer. No other dependencies.
@@ -280,6 +325,7 @@ Needs Go 1.22 or newer. No other dependencies.
 go test -race ./...                 # unit, HTTP and end-to-end tests
 go run ./cmd/quakectl run           # replay the extract into 5 nodes and verify
 go run ./cmd/quakectl bench         # latency and throughput
+go run ./cmd/quakectl run -derived  # also replay derived older versions
 go run ./cmd/quakectl run -nodes 7 -n 3 -w 1 -r 1   # other cluster shapes
 
 go run ./cmd/fetchusgs              # re-download the extract (network needed)
@@ -287,7 +333,8 @@ scripts/screenshot.sh /path/to/chrome   # re-render docs/quakectl-run.png
 ```
 
 CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
-20 seconds of fuzzing on the GeoJSON parser, `quakectl run` and one round of
+20 seconds of fuzzing on the GeoJSON parser, `quakectl run` with and without
+`-derived` and one round of
 `quakectl bench` on every push and pull request.
 
 ## Limitations
@@ -319,9 +366,10 @@ CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
 - Id-alias merging only happens on nodes that hold both records, so two
   network reports that land in different tiles are not merged.
 - The committed extract holds only the latest revision of each event (the
-  historical query does not return older ones), so the run above exercises no
-  revisions. The store's order-independence test uses derived older versions,
-  labelled as derived in the test.
+  historical query does not return older ones), so the plain run exercises no
+  revisions. The `-derived` replay and the store tests use derived older
+  single-network versions instead, labelled as derived; they are not
+  observed USGS revisions and only differ in id, ids and updated time.
 - All nodes run in one process on loopback. There is no multi-process or
   container deployment yet, and latency numbers do not include a real network.
 - Tile ownership is uneven at 128 virtual nodes (up to 17% over fair share in
