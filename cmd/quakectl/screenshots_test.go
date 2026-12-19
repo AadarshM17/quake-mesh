@@ -9,8 +9,10 @@ import (
 	"testing"
 )
 
-// Times, which move from run to run: "0.075s", "0.183".
-var seconds = regexp.MustCompile(`\d+\.\d{3}s?`)
+// Times, which move from run to run: "0.075s", "0.183". The padding before
+// them goes too: the timeline prints %7.3fs, so a step past 10s (a slow
+// runner under the race detector) has one space fewer than at 0.075s.
+var seconds = regexp.MustCompile(` *\d+\.\d{3}s?`)
 
 // docs/quakectl-chaos.txt, the transcript behind docs/quakectl-chaos.png,
 // is what quakectl chaos --seed 7 --partition 2/3 prints today, apart from
