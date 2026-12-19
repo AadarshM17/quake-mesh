@@ -37,6 +37,17 @@ func TestStartServesStatus(t *testing.T) {
 	if st.Hints == nil || st.Hints.Max != replicate.DefaultMaxHints || st.Hints.Pending != 0 {
 		t.Fatalf("hint status %+v", st.Hints)
 	}
+	if st.ReadRepair == nil || *st.ReadRepair != (replicate.RepairStats{}) {
+		t.Fatalf("read repair status %+v", st.ReadRepair)
+	}
+	off, err := Start(Options{Nodes: 3, Config: replicate.DefaultConfig, NoReadRepair: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer off.Close()
+	if st, err := off.Client.Status(context.Background(), off.Node("n1").URL); err != nil || st.ReadRepair != nil {
+		t.Fatalf("read repair off: status %+v err %v", st, err)
+	}
 }
 
 func benchEvent(i int) ingest.Event {

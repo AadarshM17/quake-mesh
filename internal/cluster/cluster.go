@@ -33,6 +33,8 @@ type Options struct {
 	// DefaultHandoffInterval; negative turns the background loop off, and
 	// callers run Coordinator.DeliverHints themselves).
 	HandoffInterval time.Duration
+	// NoReadRepair turns read repair off (it is on by default).
+	NoReadRepair bool
 }
 
 // DefaultHandoffInterval is how often nodes retry pending hints.
@@ -96,6 +98,9 @@ func Start(opts Options) (*Local, error) {
 		}
 		n.Coord = &replicate.Coordinator{Self: id, Ring: l.Ring, Local: n.Store, Transport: tr, Config: opts.Config,
 			Hints: replicate.NewHints(opts.MaxHints)}
+		if !opts.NoReadRepair {
+			n.Coord.Repair = replicate.NewReadRepair()
+		}
 		n.srv = &http.Server{Handler: (&api.Server{Coord: n.Coord}).Handler(), ReadHeaderTimeout: 5 * time.Second}
 		l.Client.SetPeer(id, n.URL)
 		l.Nodes = append(l.Nodes, n)

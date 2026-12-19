@@ -54,6 +54,10 @@ type Coordinator struct {
 	// Hints, if set, keeps writes a replica missed so DeliverHints can
 	// hand them over once it answers again (hinted handoff).
 	Hints *Hints
+	// Repair, if set, turns on read repair: after a quorum read the
+	// newest record is pushed to replicas that replied with an older or
+	// missing copy.
+	Repair *ReadRepair
 }
 
 // WriteResult reports how a write went.
@@ -154,24 +158,36 @@ func (c *Coordinator) Write(ctx context.Context, r store.Record) (WriteResult, e
 }
 
 // Read asks every owner of tile for id and returns the newest record among
-// the first R replies.
+// the first R replies. With c.Repair set, the remaining replies are still
+// collected after the read returns and every stale or missing replica is
+// repaired in the background.
 func (c *Coordinator) Read(ctx context.Context, tile ingest.Tile, id string) (ReadResult, error) {
 	owners, err := c.owners(tile, c.Config.R)
 	res := ReadResult{Replicas: owners}
 	if err != nil {
 		return res, err
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	getCtx, cancel := context.WithCancel(ctx)
+	if c.Repair != nil {
+		// Late replies feed the repair, so they outlive the read.
+		getCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
+	}
+	repairing := false
+	defer func() {
+		if !repairing {
+			cancel()
+		}
+	}()
 	ch := make(chan reply, len(owners))
 	for _, n := range owners {
 		go func(n string) {
-			r, ok, err := c.get(ctx, n, id)
+			r, ok, err := c.get(getCtx, n, id)
 			ch <- reply{node: n, rec: r, found: ok, err: err}
 		}(n)
 	}
 	var errs []error
-	for range owners {
+	var seen []reply
+	for i := range owners {
 		var rp reply
 		select {
 		case rp = <-ch:
@@ -185,11 +201,20 @@ func (c *Coordinator) Read(ctx context.Context, tile ingest.Tile, id string) (Re
 			}
 			continue
 		}
+		seen = append(seen, rp)
 		res.Replies++
 		if rp.found && (!res.Found || store.Newer(rp.rec, res.Record)) {
 			res.Record, res.Found = rp.rec, true
 		}
 		if res.Replies >= c.Config.R {
+			if c.Repair != nil {
+				repairing = true
+				c.Repair.wg.Add(1)
+				go func() {
+					defer cancel()
+					c.repair(seen, ch, len(owners)-i-1)
+				}()
+			}
 			return res, nil
 		}
 	}

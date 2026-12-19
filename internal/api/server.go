@@ -37,6 +37,9 @@ type Status struct {
 	// Hints counts this node's hinted-handoff queue; absent when the node
 	// keeps no hints.
 	Hints *replicate.HintStats `json:"hints,omitempty"`
+	// ReadRepair counts repair writes this node made as a read
+	// coordinator; absent when read repair is off.
+	ReadRepair *replicate.RepairStats `json:"readRepair,omitempty"`
 }
 
 // Handler returns the routing table.
@@ -145,6 +148,10 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 	if s.Coord.Hints != nil {
 		hs := s.Coord.Hints.Stats()
 		st.Hints = &hs
+	}
+	if s.Coord.Repair != nil {
+		rs := s.Coord.Repair.Stats()
+		st.ReadRepair = &rs
 	}
 	writeJSON(w, http.StatusOK, st)
 }

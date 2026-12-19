@@ -5,8 +5,8 @@ the standard library. Nodes split the world into 1-degree tiles with a
 consistent-hash ring, copy every write to N replicas over a JSON/HTTP API, and
 answer reads with a read quorum.
 
-This is the foundation of the project plus a seeded fault injector and hinted
-handoff. Gossip membership, read repair, anti-entropy and the `quakectl chaos` scenarios
+This is the foundation of the project plus a seeded fault injector, hinted
+handoff and read repair. Gossip membership, anti-entropy and the `quakectl chaos` scenarios
 described in [docs/DESIGN.md](docs/DESIGN.md) are not built yet;
 [docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
 
@@ -37,6 +37,8 @@ correct event set, and how fast?
   the newest of the first R replies. With N=3, W=2, R=2 the read and write sets
   always overlap. A replica that misses a write gets a hint on the
   coordinator, which hands the write over once that replica answers again.
+  A read pushes the newest copy it saw to any replica that answered with an
+  older copy or none (read repair).
 - **Conflict handling**: each event is a last-writer-wins register ordered by
   the USGS `updated` time, then the writing node's id, then the event id.
   Records that share any id from the USGS `ids` field are folded into one
@@ -73,7 +75,7 @@ flowchart LR
 | `internal/ingest` | Parse and validate GeoJSON features, normalise ids, map to tiles |
 | `internal/ring` | Consistent-hash ring with virtual nodes |
 | `internal/store` | Per-node LWW store with id-alias merging and a tile index |
-| `internal/replicate` | Quorum write fan-out and quorum reads over a `Transport` interface; bounded hinted handoff |
+| `internal/replicate` | Quorum write fan-out and quorum reads over a `Transport` interface; bounded hinted handoff; read repair |
 | `internal/api` | Node HTTP routes and the client nodes use to call each other |
 | `internal/cluster` | Start N nodes in one process, each on its own loopback port |
 | `internal/replay` | Feed events in origin-time order through each tile's primary |
@@ -90,7 +92,7 @@ Node API:
 | `PUT /replica/events/{id}` | Store a record in this node only (called by coordinators). |
 | `GET /replica/events/{id}` | Read this node's local copy. |
 | `GET /tiles/{tile}/events` | This node's local records for one tile. |
-| `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for, and hint counters (`pending`, `max`, `stored`, `delivered`, `dropped`, `byTarget`). |
+| `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for, hint counters (`pending`, `max`, `stored`, `delivered`, `dropped`, `byTarget`) and read-repair counters (`reads`, `repaired`, `failed`). |
 
 ## Results
 
@@ -187,6 +189,37 @@ coordinators rotating over the live nodes, handoff every 20 ms:
 - With the bound set to 25 and n3 down for all 1,000 writes, each of the
   other four nodes held 25 pending hints (100 in total) and refused 490.
 
+### Read repair
+
+After a quorum read has its R replies and has answered, the coordinator keeps
+collecting the remaining replies in the background. Every replica that
+replied with an older copy or no copy gets the newest record seen; if a late
+reply is newer than the answer, the replicas that answered first are
+repaired with it. Repairs add no latency to the read. Each node counts the
+reads that found a stale replica, and the repair writes that succeeded and
+failed, in `/cluster/status` under `readRepair`. `Coordinator.Repair` turns it
+on; the in-process cluster enables it unless `Options.NoReadRepair` is set.
+
+`go test -race -count=1 -v -run ReadRepairHeals ./internal/chaos`, two runs on
+the same machine, 5-node HTTP cluster, N=3, W=2, R=2, hinted handoff turned
+off so nothing else heals the replica, n3 crashed for writes 200 to 799 of
+the 1,000-event extract:
+
+- All 1,000 writes acknowledged; n3 was missing 365 of the events it owns.
+- One quorum read of each event, rotating over all five nodes, took 639 ms
+  and 539 ms. The reads made 365 repair writes in 365 reads, 0 failed, and
+  afterwards n3 held every event it owns.
+- A second pass of 1,000 reads made no repair writes.
+
+`TestReadRepairUpdatesStaleReplica` in `internal/replicate` checks the
+single-key case: one owner left at an older version is at the newest version
+after one read, and the repair is counted once.
+
+`go run ./cmd/quakectl bench` after this change (late read replies are now
+awaited in the background instead of cancelled): quorum write 6,629 ops/s,
+p50 0.97 ms, p99 3.05 ms; quorum read 5,709 ops/s, p50 1.27 ms, p99 3.44 ms.
+The table above and the screenshot are from the earlier run.
+
 ## How to run
 
 Needs Go 1.22 or newer. No other dependencies.
@@ -212,8 +245,11 @@ CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
   crash only cuts a node off: its store keeps its data, and a crashed node
   can still store its own copy if a client writes through it.
 - Hints live in coordinator memory: a coordinator that restarts, or a hint
-  refused at the bound, leaves the replica stale until something rewrites it.
-  Read repair and Merkle anti-entropy, planned next, close that gap.
+  refused at the bound, leaves the replica stale until something rewrites it
+  or reads it. Read repair only heals keys that are read; Merkle anti-entropy,
+  planned next, is for the rest.
+- Read repair is not retried: a repair write that fails is counted and left
+  for the next read. Repair only happens after a read reaches its quorum.
 - A hint is stored on any failed put, including a timeout where the replica
   did store the record; redelivery is then a harmless duplicate. Writes that
   missed W are hinted too, so a failed client write can still land later.
