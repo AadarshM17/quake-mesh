@@ -108,6 +108,9 @@ Node API:
 | `PUT /replica/events/{id}` | Store a record in this node only (called by coordinators). |
 | `GET /replica/events/{id}` | Read this node's local copy. |
 | `GET /tiles/{tile}/events` | This node's local records for one tile. |
+| `GET /query?bbox=minLon,minLat,maxLon,maxLat&minmag=M` | Events in a box, newest origin time first, gathered from the owners of every tile the box covers. `minLon > maxLon` crosses the antimeridian. `minmag` is optional (without it, events with no magnitude are included); an optional `r` sets how many owners of each tile must answer (default R). 400 on a malformed box, 503 if a tile is short of `r` answering owners. |
+| `GET /replica/query?bbox=...` | Every record this node holds in the box's tiles, unfiltered (called by query coordinators). |
+| `GET /metrics` | Plain-text counters in the Prometheus format: requests by route pattern and status code, quorum failures by operation (`read`, `write`, `query`), and the hint and read-repair counters when they are on. |
 | `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for, hint counters (`pending`, `max`, `stored`, `delivered`, `dropped`, `byTarget`) and read-repair counters (`reads`, `repaired`, `failed`), anti-entropy counters (`syncs`, `equal`, `roundTrips`, `tiles`, `pulled`, `pushed`, `failed`), the gossip `membership` list (`id`, `state`, `incarnation`) and gossip counters (`rounds`, `pings`, `acks`, `pingReqs`, `suspected`, `declared`, `refuted`, `reconnects`) and rebalance totals (`changes`, `movedTiles`, `sent`, `failed`, `dropped`). |
 | `GET /merkle/{peer}` | Root hash, height and leaf count of this node's tree over the tiles it shares with `peer`. 404 if `peer` is not a member. |
 | `GET /merkle/{peer}/children?level=L&i=a,b` | Child hashes of tree nodes `a`, `b` at level `L` (leaves are level 0; up to 256 indexes). |
@@ -734,6 +737,58 @@ in `cmd/quakectl` checks that one simulated hour costs 300, 300 and 60
 requests, that every strategy sees the same events, and that the feed-owned
 writes all read back.
 
+### Box queries and metrics
+
+`GET /query` turns the box into the 1-degree tiles it covers. A box with
+`minLon > maxLon` wraps: `179,50,-179,52` covers columns 179, -180 and -179,
+not the 358 columns in between, and longitude 180 falls in column -180 as
+it does for placement. The coordinator asks each owner of those tiles once,
+for all of its tiles in the box (`GET /replica/query`), and needs `r`
+answering owners for every tile, so with W+R>N a query sees every
+acknowledged write in the box, as a single read does. Replicas send whole
+tiles; the coordinator merges the replies through a store (the same
+last-writer-wins and id-alias rules) and only then filters by the exact box
+and `minmag`. Filtering on the replicas would let a stale copy through: a
+replica that missed a revision down to M4.2 would still match `minmag=4.5`.
+`TestQueryFiltersAfterMerge` checks that case.
+
+`TestQueryOnExtract` writes the committed 1,000-event extract into five
+nodes and checks five queries against event lists worked out from the raw
+GeoJSON, not from this code: Noto at M6+ (2 events), Fiji and Tonga across
+the antimeridian at M4.3+ (10) and with no minimum (13), the Aleutians
+across the antimeridian at M3+ (4), and the whole globe at M6+ (4). The same
+Aleutian band written the other way round, `-179,50,179,52`, is the
+358-degree strip between and returns 23 other events. On that cluster the
+Aleutian query took 0.29 ms and the whole-globe query, which checks the
+owners of 64,800 tiles, 41 to 44 ms on loopback:
+
+```
+GET /query?bbox=179,50,-179,52&minmag=3
+{"bbox":"179,50,-179,52","minmag":3,"count":4,"events":[{"id":"us7000lynt",...,"lon":-179.7799,"lat":51.6969,...},
+ {"id":"us6000m3f3",...},{"id":"us7000luc5",...,"lon":179.1607,...},{"id":"us7000lts6",...}],
+ "tiles":9,"nodes":["n1","n2","n3","n4","n5"],"replies":5}
+```
+
+`/metrics` on the node that coordinated those queries, after the replay:
+
+```
+# HELP quakemesh_http_requests_total HTTP requests this node served, by route pattern and status code.
+# TYPE quakemesh_http_requests_total counter
+quakemesh_http_requests_total{node="n2",route="GET /query",code="200"} 3
+quakemesh_http_requests_total{node="n2",route="PUT /events/{id}",code="200"} 185
+quakemesh_http_requests_total{node="n2",route="PUT /replica/events/{id}",code="200"} 366
+# HELP quakemesh_quorum_failures_total Client reads, writes and box queries this node coordinated that failed because too few replicas answered.
+# TYPE quakemesh_quorum_failures_total counter
+quakemesh_quorum_failures_total{node="n2",op="read"} 0
+quakemesh_quorum_failures_total{node="n2",op="write"} 0
+quakemesh_quorum_failures_total{node="n2",op="query"} 0
+```
+
+`TestMetrics` drives one node through a hinted write, a repaired read, an
+R=3 read and an R=3 query with a replica down, a bad box and an unknown
+route, and checks every resulting line, including the hint
+(`quakemesh_hints_*`) and read-repair (`quakemesh_read_repair_*`) counters.
+
 ## How to run
 
 Needs Go 1.22 or newer. No other dependencies.
@@ -808,6 +863,12 @@ and pull request.
   once, at the end of the split, with every write finished; it says nothing
   about reads racing writes, and since each event is written once its stale
   answers are not-founds, not older revisions.
+- Box queries return every match in one response, with no paging, and a
+  box covering many tiles costs one ring lookup per tile (64,800 for the
+  globe). Only the HTTP client can query replicas by box: a coordinator whose
+  transport is wrapped by the chaos net answers `/query` with 500, so the
+  chaos scenarios do not exercise it. Counters in `/metrics` live in memory
+  and restart at zero with the node.
 - Reads need the tile. If USGS moves an event across a tile boundary in a
   revision, the old copy stays on the old tile's replicas.
 - Id-alias merging only happens on nodes that hold both records, so two

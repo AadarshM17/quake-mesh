@@ -20,7 +20,7 @@ comes with its own tests.
 9. Stale-read rate and read availability by quorum setting during a split. Done.
 10. Live USGS feed polling with If-Modified-Since and backoff. Done.
 11. Upstream load: tile-owned polling against independent pollers. Done.
-12. `GET /query?bbox=&minmag=` and `/metrics`.
+12. `GET /query?bbox=&minmag=` and `/metrics`. Done.
 13. OpenAPI 3 spec and a contract test.
 14. `quakectl serve`, Dockerfile and a 5-node docker compose cluster.
 15. `quakectl status` and `quakectl top`.
