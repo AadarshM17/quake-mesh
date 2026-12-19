@@ -109,8 +109,26 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # A registry pull can time out on the runner (Docker Hub i/o timeout
+      # while resolving golang:1.22-alpine), so pull the base images with
+      # retries first; the build then finds them in the local image store.
+      - name: pull the base images (with retries)
+        run: |
+          for image in golang:1.22-alpine gcr.io/distroless/static-debian12:nonroot; do
+            for attempt in 1 2 3 4 5; do
+              docker pull "$image" && break
+              if [ "$attempt" = 5 ]; then echo "could not pull $image"; exit 1; fi
+              echo "pull of $image failed (attempt $attempt), retrying"; sleep $((attempt * 10))
+            done
+          done
+
       - name: build the image
-        run: docker compose build
+        run: |
+          for attempt in 1 2 3; do
+            docker compose build && exit 0
+            echo "docker compose build failed (attempt $attempt), retrying"; sleep $((attempt * 10))
+          done
+          exit 1
 
       - name: start the 5-node cluster
         run: docker compose up -d
