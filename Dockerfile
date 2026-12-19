@@ -1,6 +1,8 @@
 # Build a static quakectl, then copy only the binary and the committed
 # extract into a distroless image that runs as a non-root user.
-FROM golang:1.22-alpine AS build
+# GO_IMAGE lets CI build from a registry mirror of the same golang image.
+ARG GO_IMAGE=golang:1.22-alpine
+FROM ${GO_IMAGE} AS build
 WORKDIR /src
 COPY go.mod ./
 RUN go mod download

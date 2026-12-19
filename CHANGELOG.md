@@ -12,7 +12,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- CI: the docker job pulls its base images with retries before `docker compose build` and retries the build, so a Docker Hub timeout on the runner no longer fails the job.
+- CI: the docker job builds from `mirror.gcr.io/library/golang:1.22-alpine` (the Dockerfile's `GO_IMAGE` build arg, default `golang:1.22-alpine`) instead of Docker Hub, pulls its base images with retries and retries `docker compose build`, so a Docker Hub timeout on the runner no longer fails the job.
 - `PUT /events/{id}` answered 200 to `{}`, `null` or a body missing `time`, `updated`, `lat` or `lon`, storing a phantom event at 0,0 with LWW clock 0 on every replica, and ignored anything after the first JSON value; such bodies are now a 400 and nothing is stored. ([#50])
 
 ## [1.0.0] - 2026-12-19

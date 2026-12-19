@@ -11,7 +11,10 @@ x-node: &node
 services:
   n1:
     <<: *node
-    build: .
+    build:
+      context: .
+      args:
+        GO_IMAGE: ${GO_IMAGE:-golang:1.22-alpine}
     hostname: n1
     command: ["serve", "-id", "n1", "-addr", ":7001", "-peers", "n1=http://n1:7001,n2=http://n2:7001,n3=http://n3:7001,n4=http://n4:7001,n5=http://n5:7001"]
     ports:
