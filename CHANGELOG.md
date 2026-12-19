@@ -1,10 +1,13 @@
 # Changelog
 
+All notable changes to this project are documented in this file. The format
+is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
+project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
 ## [Unreleased]
 
 ### Added
 - `internal/chaos`: a seeded fault-injecting transport that drops, delays and reorders replica messages, partitions nodes into groups and crashes and restarts nodes; `cluster.Options.WrapTransport` installs it in the HTTP cluster. ([#22])
-- Fix the failing CI on main ([#27]).
 - Hinted handoff: a coordinator keeps a bounded queue of writes a replica missed and redelivers them when the replica answers again; `/cluster/status` reports pending, stored, delivered and dropped hints. ([#23])
 - Read repair: after a quorum read, the coordinator pushes the newest record to replicas that replied with an older or missing copy; `/cluster/status` reports repair counts under `readRepair`. ([#24])
 - Merkle-tree anti-entropy: co-replicas compare trees over the tiles they share and exchange only the differing records; `GET /merkle/{peer}`, `/merkle/{peer}/children` and `/merkle/{peer}/leaves` expose the trees, and `/cluster/status` reports sync counts under `antiEntropy`. ([#25])
@@ -22,6 +25,49 @@
 - Screenshots of `quakectl top` during the January 2024 replay into the compose cluster (one node stopped and restarted) and of `quakectl chaos --seed 7 --partition 2/3`, embedded in the README and made by `scripts/demo-screenshots.sh`; `quakectl replay` writes a slice of the extract into a running cluster. ([#41])
 - Results on the full January 2024 month (2,249 events) in the README: replay, duplicates before and after id merging, latency, convergence over 50 seeds per scenario and reads during the split, each with its command; `quakectl run` prints a `dups:` line, and a CI job fetches the month and runs the full-month tests, `run`, `chaos` and `bench` on it. ([#42])
 - The README architecture diagram now shows the live poller, gossip, rebalancing, hinted handoff, read repair, anti-entropy and chaos, with one package table row per package; `readme_test.go` fails when a package is missing from the table or diagram, or a route in the diagram or route table is not registered. ([#43])
+- CHANGELOG.md follows Keep a Changelog, with a `0.1.0` heading for the foundation built on `main`; the README starts with the CI status badge for `ci.yml` on `main`, and a CI job fails a pull request that leaves CHANGELOG.md unchanged. ([#44])
 
 ### Fixed
+- Fix the failing CI on main. ([#27])
 - Anti-entropy works out the tiles a node shares with every co-replica in one ring scan per membership instead of one per peer and caller, so a restarted replica catches up sooner: in `TestAntiEntropyLoopConverges` under `-race`, 1.6 s to 0.49 s (1.7 s with `-cpu 1`, was 4.6 s). This fixes the failing CI on main. ([#36])
+
+## [0.1.0] - 2026-12-18
+
+The foundation, built directly on `main` before work moved to one pull
+request per roadmap item.
+
+### Added
+- `cmd/fetchusgs`, which downloads USGS events from the FDSN event service, and a committed 1,000-event January 2024 extract (M2.5+).
+- GeoJSON parsing of USGS features into normalised events, each assigned to a 1-degree tile.
+- A last-writer-wins event store keyed on the USGS `updated` time that merges records sharing network ids.
+- A consistent-hash ring with virtual nodes that maps each tile to its N owners.
+- Quorum writes that fan out to N replicas and return after W acks, and quorum reads over a `Transport` interface.
+- A node HTTP API with quorum and replica routes, and a peer client that speaks it.
+- An in-process cluster and `quakectl run`, which replays the extract end to end over HTTP and checks every quorum read.
+- `quakectl bench`, which measures quorum write and read latency on the real extract.
+- GitHub Actions CI: gofmt, vet, race tests, fuzzing of the GeoJSON parser, the replay and the benchmark.
+
+### Fixed
+- The peer client drains and closes response bodies, so replica writes reuse TCP connections instead of opening a new one each.
+
+[#22]: https://github.com/AadarshM17/quake-mesh/pull/22
+[#23]: https://github.com/AadarshM17/quake-mesh/pull/23
+[#24]: https://github.com/AadarshM17/quake-mesh/pull/24
+[#25]: https://github.com/AadarshM17/quake-mesh/pull/25
+[#27]: https://github.com/AadarshM17/quake-mesh/pull/27
+[#28]: https://github.com/AadarshM17/quake-mesh/pull/28
+[#29]: https://github.com/AadarshM17/quake-mesh/pull/29
+[#30]: https://github.com/AadarshM17/quake-mesh/pull/30
+[#31]: https://github.com/AadarshM17/quake-mesh/pull/31
+[#32]: https://github.com/AadarshM17/quake-mesh/pull/32
+[#33]: https://github.com/AadarshM17/quake-mesh/pull/33
+[#34]: https://github.com/AadarshM17/quake-mesh/pull/34
+[#36]: https://github.com/AadarshM17/quake-mesh/pull/36
+[#37]: https://github.com/AadarshM17/quake-mesh/pull/37
+[#38]: https://github.com/AadarshM17/quake-mesh/pull/38
+[#39]: https://github.com/AadarshM17/quake-mesh/pull/39
+[#40]: https://github.com/AadarshM17/quake-mesh/pull/40
+[#41]: https://github.com/AadarshM17/quake-mesh/pull/41
+[#42]: https://github.com/AadarshM17/quake-mesh/pull/42
+[#43]: https://github.com/AadarshM17/quake-mesh/pull/43
+[#44]: https://github.com/AadarshM17/quake-mesh/pull/44

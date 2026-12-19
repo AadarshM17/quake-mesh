@@ -8,6 +8,23 @@ permissions:
   contents: read
 
 jobs:
+  changelog:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: the pull request adds a CHANGELOG.md line
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if ! git diff --name-only "$BASE"...HEAD | grep -qx CHANGELOG.md; then
+            echo "CHANGELOG.md is unchanged: add a bullet under ## [Unreleased]"; exit 1
+          fi
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
