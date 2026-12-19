@@ -56,6 +56,18 @@ func TestDispatchErrors(t *testing.T) {
 	}
 }
 
+func TestDispatchVersion(t *testing.T) {
+	defer func(v string) { version = v }(version)
+	version = "v1.2.3"
+	var out bytes.Buffer
+	if err := dispatch([]string{"version"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != "quakectl v1.2.3\n" {
+		t.Errorf("version printed %q", got)
+	}
+}
+
 // The derived replay also feeds 620 older single-network versions (derived
 // from the ids lists, not USGS data). Every one is older than its real event
 // and lists a subset of its ids, so the cluster must end in exactly the

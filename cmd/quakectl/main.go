@@ -9,6 +9,7 @@
 //	quakectl replay [flags]  write the extract into a running multi-process cluster
 //	quakectl status [flags]  print one node's view of the cluster
 //	quakectl top   [flags]   live view: ring ownership, node table, Merkle-root agreement
+//	quakectl version         print the release version
 package main
 
 import (
@@ -18,6 +19,10 @@ import (
 )
 
 const defaultData = "testdata/usgs_2024-01_m2.5_first1000.geojson"
+
+// version is set at release build time with
+// -ldflags "-X main.version=v1.0.0" (see scripts/release.sh).
+var version = "dev"
 
 func main() {
 	if err := dispatch(os.Args[1:], os.Stdout); err != nil {
@@ -56,6 +61,9 @@ func dispatch(args []string, out io.Writer) error {
 		return statusCmd(args[1:], out)
 	case "top":
 		return topCmd(args[1:], out)
+	case "version", "-version", "--version":
+		fmt.Fprintln(out, "quakectl", version)
+		return nil
 	case "help", "-h", "--help":
 		usage(out)
 		return nil
@@ -81,5 +89,6 @@ commands:
   status  print one node's view: -addr http://localhost:7001
   top     live cluster view (ring ownership, node state, event count,
           replica lag, Merkle-root agreement): -peers n1=http://...,n2=...
+  version print the release version
 `)
 }
