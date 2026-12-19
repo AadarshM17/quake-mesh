@@ -17,7 +17,8 @@ events in its primary tiles, and `quakectl load`, which counts the feed
 requests and events transferred by independent, tile-filtered and
 feed-owned polling of a recorded feed, and `quakectl serve`, which runs
 one node per process, with a Dockerfile and a 5-node docker compose
-cluster. Later items are listed in order in
+cluster, and `quakectl status` and `quakectl top`, which print one node's
+view and a live cluster view. Later items are listed in order in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ![Real output of quakectl run and quakectl bench](docs/quakectl-run.png)
@@ -98,7 +99,7 @@ flowchart LR
 | `internal/scenario` | Seeded split, divergent writes, crash, heal and round-by-round convergence on an HTTP cluster; measures divergence, rounds to equal Merkle roots and lost acknowledged writes |
 | `internal/feed` | Poll the USGS summary feed: If-Modified-Since from the last parsed body's Last-Modified, doubling backoff on errors, 5xx, 429 and malformed bodies (Retry-After honoured), a Keep filter for a node's primary tiles, `OwnsFeed` (the ring owner of a feed polls it), and a counting server that replays a recorded past-day feed at a simulated time |
 | `internal/stats` | Nearest-rank percentiles for the measurements |
-| `cmd/quakectl` | `run` (replay and verify), `bench` (latency) and `chaos` (partition, heal and crash scenarios) `poll` (live feed into the cluster) and `load` (upstream requests by polling strategy) |
+| `cmd/quakectl` | `run` (replay and verify), `bench` (latency) and `chaos` (partition, heal and crash scenarios) `poll` (live feed into the cluster), `load` (upstream requests by polling strategy), `serve` (one node per process), `status` (one node's view) and `top` (live ring ownership, node table and Merkle-root agreement) |
 
 Node API:
 
@@ -112,7 +113,7 @@ Node API:
 | `GET /query?bbox=minLon,minLat,maxLon,maxLat&minmag=M` | Events in a box, newest origin time first, gathered from the owners of every tile the box covers. `minLon > maxLon` crosses the antimeridian. `minmag` is optional (without it, events with no magnitude are included); an optional `r` sets how many owners of each tile must answer (default R). 400 on a malformed box, 503 if a tile is short of `r` answering owners. |
 | `GET /replica/query?bbox=...` | Every record this node holds in the box's tiles, unfiltered (called by query coordinators). |
 | `GET /metrics` | Plain-text counters in the Prometheus format: requests by route pattern and status code, quorum failures by operation (`read`, `write`, `query`), and the hint and read-repair counters when they are on. |
-| `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for, hint counters (`pending`, `max`, `stored`, `delivered`, `dropped`, `byTarget`) and read-repair counters (`reads`, `repaired`, `failed`), anti-entropy counters (`syncs`, `equal`, `roundTrips`, `tiles`, `pulled`, `pushed`, `failed`), the gossip `membership` list (`id`, `state`, `incarnation`) and gossip counters (`rounds`, `pings`, `acks`, `pingReqs`, `suspected`, `declared`, `refuted`, `reconnects`) and rebalance totals (`changes`, `movedTiles`, `sent`, `failed`, `dropped`). |
+| `GET /cluster/status` | Node id, members, quorum config, store counts, tiles this node is primary for, the ring version (`ringVersion`) and every member's primary and owned tile counts (`ownership`, cached per ring version), hint counters (`pending`, `max`, `stored`, `delivered`, `dropped`, `byTarget`) and read-repair counters (`reads`, `repaired`, `failed`), anti-entropy counters (`syncs`, `equal`, `roundTrips`, `tiles`, `pulled`, `pushed`, `failed`), the gossip `membership` list (`id`, `state`, `incarnation`) and gossip counters (`rounds`, `pings`, `acks`, `pingReqs`, `suspected`, `declared`, `refuted`, `reconnects`) and rebalance totals (`changes`, `movedTiles`, `sent`, `failed`, `dropped`). |
 | `GET /merkle/{peer}` | Root hash, height and leaf count of this node's tree over the tiles it shares with `peer`. 404 if `peer` is not a member. |
 | `GET /merkle/{peer}/children?level=L&i=a,b` | Child hashes of tree nodes `a`, `b` at level `L` (leaves are level 0; up to 256 indexes). |
 | `GET /merkle/{peer}/leaves?i=a,b` | The tiles at leaf indexes `a`, `b` and the `(id, updated, origin)` digests this node holds in each. |
@@ -845,6 +846,55 @@ incarnation 1 after 0.96 s, and the restarted, empty n2 held its 26 records
 again 1.32 s after the start, pushed by its co-replicas' anti-entropy
 (n1 9, n3 2, n5 15).
 
+### Cluster views: `quakectl status` and `quakectl top`
+
+`quakectl status -addr http://localhost:7001` prints one node's
+`/cluster/status` as text: its ring version and quorums, store counts, every
+member's primary and owned tiles with the gossip state this node holds for
+it, and the hint, read-repair, anti-entropy, gossip and rebalance counters.
+
+`quakectl top -peers n1=http://localhost:7001,...` (the default is the
+compose cluster) redraws every second (`-every`); `-n 1` prints one frame
+without clearing the screen. Each frame asks every node for its status and
+every pair of answering nodes for the Merkle roots of the tiles they share,
+and shows:
+
+- a ring ownership panel: each member's primary tiles as a bar, with its
+  share of the 64,800 tiles and the tiles it holds as one of N replicas;
+- a node table: the gossip state most answering nodes give the node (a tie
+  goes to the worse state; `down` if nobody reports on it and it does not
+  answer), its event count, and its replica lag, the writes acknowledged by
+  the cluster that it has not received yet, counted as the hints other
+  nodes hold for it;
+- a footer with how many pairs' Merkle roots agree, which pairs differ, and
+  which could not be compared.
+
+`renderTop` and `renderStatus` are tested against a fixed five-node state
+(one node down and suspected by half the cluster, hints for two nodes, one
+pair of differing roots), compared line by line. A second test replays the
+extract into an in-process cluster, checks every node's row and 10/10
+agreeing pairs, then writes a newer revision of one event to its primary's
+store only and checks the two pairs that include the primary and one of
+the other owners are reported as differing (8/10).
+
+Status used to count the node's primary tiles by asking the ring for the
+owner of all 64,800 tiles on every request. The ring now has a version that
+moves on every membership change, and the server keeps every member's tile
+counts for the current version, so the ownership panel costs nothing extra.
+`BenchmarkStatus` (five members, 128 virtual nodes each, handler called
+directly) went from 10.4 ms and 194,423 allocations per request to 2.2 µs
+and 25.
+
+On five local `quakectl serve` processes (ports 17001 to 17005, default
+flags) after `TestExternalCluster` wrote its 100 events, `top` showed
+primary tiles of 15,145, 13,560, 11,952, 12,042 and 12,101 for n1 to n5,
+events 87, 26, 66, 35 and 86, lag 0 everywhere and 10/10 pairs agreeing.
+After killing n5 and rewriting all 100 events (one newer `updated` each)
+through n1, n5 showed as `dead` with a lag of 86 and the footer as 6/10
+agree with the four n5 pairs not compared. Two seconds after restarting n5
+with an empty store, it was `alive` with 86 events, lag 0, and 10/10 pairs
+agreed.
+
 ## How to run
 
 Needs Go 1.22 or newer. No other dependencies.
@@ -863,6 +913,8 @@ go run ./cmd/quakectl load -hours 24                 # upstream requests by poll
 
 go run ./cmd/quakectl serve -id n1 -addr :7001 -peers n1=http://localhost:7001,n2=http://localhost:7002 -n 2
 docker compose up -d --build        # 5 nodes on localhost:7001-7005
+go run ./cmd/quakectl status -addr http://localhost:7001  # one node's view
+go run ./cmd/quakectl top           # live view of the compose cluster (Ctrl-C to quit)
 
 go run ./cmd/fetchusgs              # re-download the extract (network needed)
 scripts/screenshot.sh /path/to/chrome   # re-render docs/quakectl-run.png
@@ -874,9 +926,16 @@ GeoJSON parser, `quakectl run` with and without `-derived`, the seed 7
 `quakectl chaos` scenario, one simulated hour of `quakectl load` and one
 round of `quakectl bench` on every push
 and pull request. A second job builds the Docker image, starts the 5-node
-compose cluster and runs `TestExternalCluster` against it.
+compose cluster, runs `TestExternalCluster` against it and prints one
+frame of `quakectl top`.
 
 ## Limitations
+
+- `quakectl top`'s replica lag counts only hints: writes a replica missed
+  because a hint was refused at the bound, or because the coordinator
+  holding it restarted, do not show as lag; they show as differing Merkle
+  roots until anti-entropy repairs them. Each frame builds two trees per
+  pair of nodes (20 for five nodes), so frames get slower as stores grow.
 
 - `quakectl serve` keeps the ring fixed to the `-peers` list: gossip marks
   a stopped node dead, but nothing rebalances, so writes for its tiles need

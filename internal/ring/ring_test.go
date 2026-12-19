@@ -152,3 +152,30 @@ func TestCloneAndSetMembers(t *testing.T) {
 		t.Fatalf("no-op SetMembers changed %v %v", a, rm)
 	}
 }
+
+func TestVersionMovesOnlyOnMembershipChange(t *testing.T) {
+	r := New(8, "a", "b")
+	if v := r.Version(); v != 1 {
+		t.Fatalf("new ring version %d, want 1", v)
+	}
+	r.Add("a")    // already a member
+	r.Remove("z") // never a member
+	r.SetMembers([]string{"b", "a"})
+	if v := r.Version(); v != 1 {
+		t.Fatalf("no-op changes moved the version to %d", v)
+	}
+	r.Add("c")
+	r.Remove("a")
+	r.SetMembers([]string{"a", "b"})
+	if v := r.Version(); v != 4 {
+		t.Fatalf("version after three changes %d, want 4", v)
+	}
+	c := r.Clone()
+	if c.Version() != 4 {
+		t.Fatalf("clone version %d, want 4", c.Version())
+	}
+	c.Add("d")
+	if r.Version() != 4 || c.Version() != 5 {
+		t.Fatalf("clone and ring versions %d and %d, want 5 and 4", c.Version(), r.Version())
+	}
+}

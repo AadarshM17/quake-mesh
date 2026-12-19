@@ -23,7 +23,7 @@ comes with its own tests.
 12. `GET /query?bbox=&minmag=` and `/metrics`. Done.
 13. OpenAPI 3 spec and a contract test. Done.
 14. `quakectl serve`, Dockerfile and a 5-node docker compose cluster. Done.
-15. `quakectl status` and `quakectl top`.
+15. `quakectl status` and `quakectl top`. Done.
 16. Screenshots of `quakectl top` and the chaos timeline.
 17. Results on the full January 2024 month.
 18. Updated architecture diagram and module table.

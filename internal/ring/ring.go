@@ -16,6 +16,10 @@ type Ring struct {
 	vnodes int
 	points []point
 	nodes  map[string]bool
+	// version counts rebuilds: it starts at 1 and goes up by one on every
+	// membership change, so callers can cache anything derived from the
+	// ring's ownership and recompute it only when the version moves.
+	version uint64
 }
 
 type point struct {
@@ -65,6 +69,17 @@ func (r *Ring) rebuild() {
 		return pts[i].node < pts[j].node
 	})
 	r.points = pts
+	r.version++
+}
+
+// Version is the number of membership states this ring has had: 1 after
+// New, plus one for every Add, Remove or SetMembers that changed the
+// members. Two rings built from the same member list in the same way
+// report the same version.
+func (r *Ring) Version() uint64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.version
 }
 
 // Add puts a member on the ring. Adding an existing member is a no-op.
@@ -140,7 +155,7 @@ func (r *Ring) Primary(key string) string {
 func (r *Ring) Clone() *Ring {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	c := &Ring{vnodes: r.vnodes, nodes: make(map[string]bool, len(r.nodes))}
+	c := &Ring{vnodes: r.vnodes, nodes: make(map[string]bool, len(r.nodes)), version: r.version}
 	for n := range r.nodes {
 		c.nodes[n] = true
 	}

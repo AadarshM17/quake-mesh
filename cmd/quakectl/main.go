@@ -6,6 +6,8 @@
 //	quakectl poll  [flags]   poll the live USGS feed, each node keeping its primary tiles
 //	quakectl load  [flags]   count feed requests and events transferred per polling strategy
 //	quakectl serve [flags]   run one node of a multi-process cluster
+//	quakectl status [flags]  print one node's view of the cluster
+//	quakectl top   [flags]   live view: ring ownership, node table, Merkle-root agreement
 package main
 
 import (
@@ -46,6 +48,10 @@ func dispatch(args []string, out io.Writer) error {
 		return err
 	case "serve":
 		return serveCmd(args[1:], out)
+	case "status":
+		return statusCmd(args[1:], out)
+	case "top":
+		return topCmd(args[1:], out)
 	case "help", "-h", "--help":
 		usage(out)
 		return nil
@@ -66,5 +72,8 @@ commands:
   load    count requests per hour and events transferred: independent pollers
           against tile-filtered and feed-owned polling of a recorded feed
   serve   run one node: -id n1 -addr :7001 -peers n1=http://n1:7001,n2=...
+  status  print one node's view: -addr http://localhost:7001
+  top     live cluster view (ring ownership, node state, event count,
+          replica lag, Merkle-root agreement): -peers n1=http://...,n2=...
 `)
 }
