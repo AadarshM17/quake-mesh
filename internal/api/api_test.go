@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/AadarshM17/quake-mesh/internal/antientropy"
 	"github.com/AadarshM17/quake-mesh/internal/ingest"
 	"github.com/AadarshM17/quake-mesh/internal/replicate"
 	"github.com/AadarshM17/quake-mesh/internal/ring"
@@ -187,5 +188,75 @@ func TestClientReusesConnections(t *testing.T) {
 	defer mu.Unlock()
 	if conns != 1 {
 		t.Fatalf("opened %d connections for 100 sequential requests, want 1", conns)
+	}
+}
+
+func TestMerkleRoutes(t *testing.T) {
+	rg := ring.New(64, "n1", "n2", "n3")
+	st := store.New()
+	coord := &replicate.Coordinator{Self: "n1", Ring: rg, Local: st, Transport: NewClient(nil, nil), Config: replicate.DefaultConfig}
+	ae := &antientropy.Node{Self: "n1", Ring: rg, N: 3, Local: st}
+	srv := httptest.NewServer((&Server{Coord: coord, AE: ae}).Handler())
+	t.Cleanup(srv.Close)
+	off := httptest.NewServer((&Server{Coord: coord}).Handler())
+	t.Cleanup(off.Close)
+	c := NewClient(nil, map[string]string{"n1": srv.URL, "off": off.URL})
+	ctx := context.Background()
+
+	ev := noto()
+	ev.Tile = ingest.TileOf(ev.Lat, ev.Lon)
+	st.Put(store.Record{Event: ev, Origin: "n1"})
+	info, err := c.Root(ctx, "n1", "n2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With N=3 on three nodes every tile is shared.
+	if info.Leaves != 64800 || info.Height != 4 || info.Root == 0 || info.Root != ae.Tree("n2").Root() {
+		t.Fatalf("root %+v", info)
+	}
+	kids, err := c.Children(ctx, "n1", "n2", 4, []int{0})
+	if err != nil || len(kids) != 1 || len(kids[0]) != 16 {
+		t.Fatalf("children %v %v", kids, err)
+	}
+	leaf := -1
+	for i, tl := range ae.SharedTiles("n2") {
+		if tl == ev.Tile {
+			leaf = i
+		}
+	}
+	leaves, err := c.Leaves(ctx, "n1", "n2", []int{leaf, 0})
+	if err != nil || len(leaves) != 2 || leaves[0].Tile != ev.Tile || len(leaves[0].Digests) != 1 ||
+		leaves[0].Digests[0] != (antientropy.Digest{ID: ev.ID, Updated: ev.Updated, Origin: "n1"}) || len(leaves[1].Digests) != 0 {
+		t.Fatalf("leaves %+v %v", leaves, err)
+	}
+
+	st2, err := c.Status(ctx, srv.URL)
+	if err != nil || st2.AntiEntropy == nil {
+		t.Fatalf("status has no antiEntropy section: %+v %v", st2, err)
+	}
+
+	for _, tc := range []struct {
+		url  string
+		code int
+	}{
+		{"/merkle/n9", http.StatusNotFound},
+		{"/merkle/n2/children?level=0&i=0", http.StatusBadRequest},
+		{"/merkle/n2/children?level=4&i=1", http.StatusBadRequest},
+		{"/merkle/n2/children?level=x&i=0", http.StatusBadRequest},
+		{"/merkle/n2/leaves", http.StatusBadRequest},
+		{"/merkle/n2/leaves?i=64800", http.StatusBadRequest},
+		{"/merkle/n2/leaves?i=a", http.StatusBadRequest},
+	} {
+		resp, err := http.Get(srv.URL + tc.url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.code {
+			t.Errorf("GET %s: %d, want %d", tc.url, resp.StatusCode, tc.code)
+		}
+	}
+	if _, err := c.Root(ctx, "off", "n2"); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("anti-entropy off: %v", err)
 	}
 }
