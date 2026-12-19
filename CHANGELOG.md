@@ -26,6 +26,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Results on the full January 2024 month (2,249 events) in the README: replay, duplicates before and after id merging, latency, convergence over 50 seeds per scenario and reads during the split, each with its command; `quakectl run` prints a `dups:` line, and a CI job fetches the month and runs the full-month tests, `run`, `chaos` and `bench` on it. ([#42])
 - The README architecture diagram now shows the live poller, gossip, rebalancing, hinted handoff, read repair, anti-entropy and chaos, with one package table row per package; `readme_test.go` fails when a package is missing from the table or diagram, or a route in the diagram or route table is not registered. ([#43])
 - CHANGELOG.md follows Keep a Changelog, with a `0.1.0` heading for the foundation built on `main`; the README starts with the CI status badge for `ci.yml` on `main`, and a CI job fails a pull request that leaves CHANGELOG.md unchanged. ([#44])
+- README sections "What I learned" (quorum overlap, convergence, failed writes, the connection reuse bug, repeatable chaos) and "Next steps", citing only numbers from Results; the connection bug is re-measured (51 connections for 100 requests, write p50 1.69 ms against 1.06 ms), and `readme_test.go` fails when What I learned cites a number Results does not. ([#45])
 
 ### Fixed
 - Fix the failing CI on main. ([#27])
@@ -71,3 +72,4 @@ request per roadmap item.
 [#42]: https://github.com/AadarshM17/quake-mesh/pull/42
 [#43]: https://github.com/AadarshM17/quake-mesh/pull/43
 [#44]: https://github.com/AadarshM17/quake-mesh/pull/44
+[#45]: https://github.com/AadarshM17/quake-mesh/pull/45

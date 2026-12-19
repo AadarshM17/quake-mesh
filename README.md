@@ -253,6 +253,13 @@ A bug found by the benchmark: the peer client did not drain response bodies,
 so every replica write opened a new TCP connection and the read benchmark ran
 out of local ports. After the fix, `quakectl bench` write p50 went from 1.76 ms
 to 1.03 ms on the same machine. `TestClientReusesConnections` guards it.
+Re-measured on 2026-12-19 by commenting out the drain in
+`internal/api/client.go` and rebuilding: the test then fails with
+`opened 51 connections for 100 sequential requests, want 1`, and two
+`quakectl bench` runs, alternated with two runs of the fixed build, gave a
+quorum write p50 of 1.69 ms and 1.66 ms (3,981 and 4,100 writes/s) against
+1.06 ms and 1.05 ms (6,211 and 6,037 writes/s) with the drain. Read p50 barely
+moved (1.36 ms and 1.32 ms against 1.31 ms and 1.30 ms).
 
 ### The full January 2024 month
 
@@ -1264,3 +1271,66 @@ scenario and one round of `bench` on it.
   container deployment yet, and latency numbers do not include a real network.
 - Tile ownership is uneven at 128 virtual nodes (up to 17% over fair share in
   the run above).
+
+## What I learned
+
+Every number here is from the [Results](#results) section, where each comes
+with the command that produced it.
+
+- **Quorum overlap is a guarantee you can measure, and it costs
+  availability.** With N=3, W=2 and R=2, any two replies include one of the
+  two replicas that acknowledged a write. Over the 50 seeded 2/3 splits with
+  a crash, reads at R=2 returned a stale answer 0 times, while R=1 answered
+  84.7% of reads but 21.8% of those answers were stale. R=2 answered only
+  35.3%: a read succeeds only on the side of the split that still holds two
+  of the tile's three owners. Choosing R is choosing which of those two
+  failures you would rather show a client.
+- **Convergence was limited by failure detection, not by data transfer.**
+  A split without a crash healed in 1 round, because every write the
+  partition blocked had left a hint that was delivered at once. A node that
+  restarted empty took 5 to 7 rounds, about as long as it took every gossip
+  view to see every node alive again: nodes only run anti-entropy with a
+  peer they believe is alive. On the full month, with about 2.2 times the
+  events, the rounds did not grow; each round just moved more records.
+  Across 176,401 acknowledged writes in 150 runs, none was lost, because
+  W=2 means one crash, even one that wipes a store, always leaves a copy.
+- **A failed write is not an undone write.** Writes on the minority side
+  mostly failed their quorum but stayed on the owners that took them, and
+  hints and anti-entropy spread them after the heal (410 of 436 in the
+  seed 7 run). A client that retries after an error may find its first
+  attempt already stored.
+- **The benchmark found a bug the tests did not.** The peer client closed
+  response bodies without reading them to the end, so Go's HTTP client
+  could not reuse the connection: 100 sequential requests opened 51
+  connections instead of 1. Every replica write paid for a new TCP
+  handshake, and the read benchmark ran out of local ports. Draining the
+  body moved the quorum write p50 from 1.69 ms to 1.06 ms in the
+  re-measurement, and `TestClientReusesConnections` now fails if it comes
+  back.
+- **Chaos is only useful when a seed repeats.** The scenarios turn the
+  background loops off and drive every gossip, hint and anti-entropy round
+  themselves, and the fault injector picks per-message faults by hashing
+  the seed with the message rather than drawing from a shared random
+  stream. Two runs of each of seeds 1 to 50 gave the same groups, crashed
+  node, acknowledged writes, divergence and rounds, so a failing seed can
+  be replayed and the seed 7 test asserts exact counts.
+
+## Next steps
+
+In rough order, each starting from a limitation listed above:
+
+- Tag v1.0.0 and publish binaries from CI (the last roadmap item).
+- Let `quakectl serve` rebalance: rebuild the ring from the gossip view
+  instead of the fixed `-peers` list, and agree across processes on when to
+  switch, which the in-process write gate does not cover.
+- Keep stores and hints on disk, so a restarted container does not come
+  back empty and lean on anti-entropy for everything it held.
+- Run feed-owned polling inside long-lived nodes, crash the owner, and
+  measure how long the next ring owner takes to pick the feed up.
+- Add message drops and delays to the chaos scenarios, and read while
+  writes are still in flight, so stale reads can include older revisions
+  and not only not-founds.
+- Measure latency and convergence on the docker compose cluster, where
+  requests cross a real network stack between processes.
+- Maintain Merkle trees incrementally and hash alias lists too, so two
+  copies that differ only in aliases are repaired.

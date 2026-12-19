@@ -175,3 +175,62 @@ func TestRouteTableMatchesServer(t *testing.T) {
 		}
 	}
 }
+
+// section returns the README text under "## name" up to the next level-2
+// heading, without the heading line.
+func section(t *testing.T, readme, name string) string {
+	t.Helper()
+	h := "\n## " + name + "\n"
+	i := strings.Index(readme, h)
+	if i < 0 {
+		t.Fatalf("README has no ## %s section", name)
+	}
+	s := readme[i+len(h):]
+	if j := strings.Index(s, "\n## "); j >= 0 {
+		s = s[:j]
+	}
+	return s
+}
+
+var number = regexp.MustCompile(`\d[\d,]*(?:\.\d+)?`)
+
+func numbers(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, n := range number.FindAllString(s, -1) {
+		out[strings.TrimRight(n, ",")] = true
+	}
+	return out
+}
+
+// "What I learned" may only repeat measured results: every number in it must
+// also appear in the Results section, where each comes with its command.
+func TestWhatILearnedCitesOnlyMeasuredNumbers(t *testing.T) {
+	r := readFile(t, "README.md")
+	learned := section(t, r, "What I learned")
+	results := numbers(section(t, r, "Results"))
+	found := numbers(learned)
+	if len(found) == 0 {
+		t.Fatal("What I learned cites no measured numbers")
+	}
+	for n := range found {
+		if !results[n] {
+			t.Errorf("What I learned says %s, which the Results section does not", n)
+		}
+	}
+	for _, topic := range []string{"Quorum overlap", "Convergence", "connection"} {
+		if !strings.Contains(learned, topic) {
+			t.Errorf("What I learned does not cover %q", topic)
+		}
+	}
+}
+
+func TestNextStepsFollowsWhatILearned(t *testing.T) {
+	r := readFile(t, "README.md")
+	next := section(t, r, "Next steps")
+	if strings.Index(r, "\n## What I learned\n") > strings.Index(r, "\n## Next steps\n") {
+		t.Error("Next steps comes before What I learned")
+	}
+	if strings.Count(next, "\n- ") < 3 {
+		t.Errorf("Next steps lists %d items, want at least 3", strings.Count(next, "\n- "))
+	}
+}
