@@ -4,6 +4,7 @@
 //	quakectl bench [flags]   measure quorum write and read latency over HTTP
 //	quakectl chaos [flags]   run seeded partition, heal and crash scenarios
 //	quakectl poll  [flags]   poll the live USGS feed, each node keeping its primary tiles
+//	quakectl load  [flags]   count feed requests and events transferred per polling strategy
 package main
 
 import (
@@ -39,6 +40,9 @@ func dispatch(args []string, out io.Writer) error {
 	case "poll":
 		_, err := pollCmd(args[1:], out)
 		return err
+	case "load":
+		_, err := loadCmd(args[1:], out)
+		return err
 	case "help", "-h", "--help":
 		usage(out)
 		return nil
@@ -56,5 +60,7 @@ commands:
   bench   measure quorum write and read latency over HTTP
   chaos   run seeded partition, heal and crash scenarios and measure convergence
   poll    poll the live USGS feed; each node keeps the events in its primary tiles
+  load    count requests per hour and events transferred: independent pollers
+          against tile-filtered and feed-owned polling of a recorded feed
 `)
 }

@@ -238,3 +238,12 @@ func (p *Poller) Run(ctx context.Context, handle func(Result, error)) {
 func PrimaryOf(rg *ring.Ring, node string) func(ingest.Tile) bool {
 	return func(t ingest.Tile) bool { return rg.Primary(string(t)) == node }
 }
+
+// FeedKey is the ring key that decides which node polls url: one feed is
+// one key, so a cluster that polls by ownership sends one request per
+// interval however many nodes it has.
+func FeedKey(url string) string { return "feed:" + url }
+
+// OwnsFeed reports whether node is the primary of url's key on rg. It reads
+// the ring on every call, so a rebalance moves the polling to another node.
+func OwnsFeed(rg *ring.Ring, url, node string) bool { return rg.Primary(FeedKey(url)) == node }

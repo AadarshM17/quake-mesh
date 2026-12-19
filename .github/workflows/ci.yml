@@ -49,5 +49,8 @@ jobs:
       - name: chaos, seed 7 timeline (2/3 split, one crash)
         run: go run ./cmd/quakectl chaos --seed 7 --partition 2/3
 
+      - name: upstream load, one simulated hour (recorded feed)
+        run: go run ./cmd/quakectl load
+
       - name: benchmark (one round)
         run: go run ./cmd/quakectl bench -rounds 1
