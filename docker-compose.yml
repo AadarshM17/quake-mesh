@@ -1,0 +1,42 @@
+# A 5-node quake-mesh cluster, one `quakectl serve` process per container.
+# Every node gets the same peer list; N=3, W=2, R=2. Node nK is published
+# on localhost:700K.
+
+# Only n1 builds the image; the others run the same tag, so one build serves
+# all five.
+x-node: &node
+  image: quake-mesh:local
+  restart: unless-stopped
+
+services:
+  n1:
+    <<: *node
+    build: .
+    hostname: n1
+    command: ["serve", "-id", "n1", "-addr", ":7001", "-peers", "n1=http://n1:7001,n2=http://n2:7001,n3=http://n3:7001,n4=http://n4:7001,n5=http://n5:7001"]
+    ports:
+      - "7001:7001"
+  n2:
+    <<: *node
+    hostname: n2
+    command: ["serve", "-id", "n2", "-addr", ":7001", "-peers", "n1=http://n1:7001,n2=http://n2:7001,n3=http://n3:7001,n4=http://n4:7001,n5=http://n5:7001"]
+    ports:
+      - "7002:7001"
+  n3:
+    <<: *node
+    hostname: n3
+    command: ["serve", "-id", "n3", "-addr", ":7001", "-peers", "n1=http://n1:7001,n2=http://n2:7001,n3=http://n3:7001,n4=http://n4:7001,n5=http://n5:7001"]
+    ports:
+      - "7003:7001"
+  n4:
+    <<: *node
+    hostname: n4
+    command: ["serve", "-id", "n4", "-addr", ":7001", "-peers", "n1=http://n1:7001,n2=http://n2:7001,n3=http://n3:7001,n4=http://n4:7001,n5=http://n5:7001"]
+    ports:
+      - "7004:7001"
+  n5:
+    <<: *node
+    hostname: n5
+    command: ["serve", "-id", "n5", "-addr", ":7001", "-peers", "n1=http://n1:7001,n2=http://n2:7001,n3=http://n3:7001,n4=http://n4:7001,n5=http://n5:7001"]
+    ports:
+      - "7005:7001"

@@ -93,6 +93,7 @@ func startServe(cfg serveConfig, log *slog.Logger) (*served, error) {
 		}
 	}
 	sort.Strings(members)
+	sort.Strings(others)
 	if cfg.Quorum.W > len(members) || cfg.Quorum.R > len(members) {
 		return nil, fmt.Errorf("W=%d and R=%d need at least that many nodes, have %d", cfg.Quorum.W, cfg.Quorum.R, len(members))
 	}
