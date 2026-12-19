@@ -27,6 +27,12 @@ func TestChaosFiftySeedsLoseNothing(t *testing.T) {
 	if sum.RoundsP50 < 5 || sum.RoundsP99 > 7 {
 		t.Fatalf("rounds p50 %d p99 %d", sum.RoundsP50, sum.RoundsP99)
 	}
+	// W+R > N: no answer at R=2 is stale, while R=1 answers more GETs and
+	// some of them are stale.
+	if len(sum.Reads) != 2 || sum.Reads[1].R != 2 || sum.Reads[1].All.Stale != 0 ||
+		sum.Reads[0].All.Stale == 0 || sum.Reads[0].All.Answered <= sum.Reads[1].All.Answered {
+		t.Fatalf("reads %+v", sum.Reads)
+	}
 	t.Logf("convergence p50 %s p99 %s, rounds p50 %d p99 %d, %d acknowledged writes, 0 lost",
 		sum.ConvergeP50, sum.ConvergeP99, sum.RoundsP50, sum.RoundsP99, sum.Acked)
 }
