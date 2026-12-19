@@ -29,7 +29,7 @@ comes with its own tests.
 18. Updated architecture diagram and module table. Done.
 19. CHANGELOG.md and a README CI badge. Done.
 20. "What I learned" and "Next steps" in the README. Done.
-21. v1.0.0 release with binaries.
+21. v1.0.0 release with binaries. Done.
 
 Rules that carry over: every number in the README comes from a command in this
 repo run on the committed or re-fetched USGS data; derived or synthetic data

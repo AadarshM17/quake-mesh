@@ -24,6 +24,10 @@ import (
 	"time"
 )
 
+// version is set at release build time with
+// -ldflags "-X main.version=v1.0.0" (see scripts/release.sh).
+var version = "dev"
+
 const endpoint = "https://earthquake.usgs.gov/fdsnws/event/1/query"
 
 // keep lists the feature properties copied into the extract.
@@ -52,7 +56,12 @@ func main() {
 	limit := flag.Int("limit", 1000, "keep the earliest N events by origin time (0 = all)")
 	raw := flag.Bool("raw", false, "write the response unchanged (ignores -limit)")
 	out := flag.String("out", "testdata/usgs_2024-01_m2.5_first1000.geojson", "output file")
+	showVersion := flag.Bool("version", false, "print the release version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("fetchusgs", version)
+		return
+	}
 
 	q := url.Values{}
 	q.Set("format", "geojson")

@@ -2,6 +2,7 @@
 /bin/
 /quakectl
 /fetchusgs
+/dist/
 *.test
 *.out
 

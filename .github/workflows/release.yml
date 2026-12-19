@@ -1,0 +1,67 @@
+name: release
+
+# Runs on every version tag. A pre-release tag (v1.0.0-rc.1) is a test of the
+# workflow: it builds the same binaries and publishes a GitHub pre-release.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: test (race detector)
+        run: go test -race -count=1 ./...
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: release notes from CHANGELOG.md
+        run: scripts/release-notes.sh "$GITHUB_REF_NAME" > notes.md
+
+      - name: build quakectl and fetchusgs for linux, darwin and windows (amd64, arm64)
+        run: scripts/release.sh "$GITHUB_REF_NAME"
+
+      - name: smoke-test the linux/amd64 binaries
+        run: |
+          dir="quake-mesh_${GITHUB_REF_NAME}_linux_amd64"
+          tar -C "$RUNNER_TEMP" -xzf "dist/$dir.tar.gz"
+          "$RUNNER_TEMP/$dir/quakectl" version | tee /dev/stderr | grep -qx "quakectl $GITHUB_REF_NAME"
+          "$RUNNER_TEMP/$dir/fetchusgs" -version | grep -qx "fetchusgs $GITHUB_REF_NAME"
+          cd "$RUNNER_TEMP/$dir" && ./quakectl run
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
+            --title "quake-mesh $GITHUB_REF_NAME" --notes-file notes.md $pre

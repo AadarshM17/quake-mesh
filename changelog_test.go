@@ -91,3 +91,32 @@ func TestChangelogShape(t *testing.T) {
 		seen[v] = true
 	}
 }
+
+// TestChangelogV1 checks the v1.0.0 section exists, is newer than 0.1.0, and
+// that every number its summary cites appears in the README, where Results
+// gives the command behind it.
+func TestChangelogV1(t *testing.T) {
+	c := readFile(t, "CHANGELOG.md")
+	i := strings.Index(c, "\n## [1.0.0] - ")
+	if i < 0 {
+		t.Fatal("CHANGELOG has no ## [1.0.0] heading")
+	}
+	if j := strings.Index(c, "\n## [0.1.0] - "); j < i {
+		t.Error("1.0.0 must come before 0.1.0")
+	}
+	body := c[i+1:]
+	body = body[strings.Index(body, "\n")+1:]
+	summary := body[:strings.Index(body, "\n### ")]
+	if strings.TrimSpace(summary) == "" {
+		t.Fatal("1.0.0 has no summary paragraph")
+	}
+	r := readFile(t, "README.md")
+	for _, n := range regexp.MustCompile(`\d[\d,.]*\d%?x?|\d%?x?`).FindAllString(strings.ReplaceAll(summary, "\n", " "), -1) {
+		if n == "1.0.0" || n == "2024" {
+			continue
+		}
+		if !strings.Contains(r, n) {
+			t.Errorf("the 1.0.0 summary cites %s, which the README does not", n)
+		}
+	}
+}
