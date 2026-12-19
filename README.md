@@ -15,8 +15,9 @@ against R=2 during the split, and `quakectl poll`, which polls the live
 USGS feed with If-Modified-Since and backoff, each node keeping only the
 events in its primary tiles, and `quakectl load`, which counts the feed
 requests and events transferred by independent, tile-filtered and
-feed-owned polling of a recorded feed. Later items, such as a
-multi-process deployment, are listed in order in
+feed-owned polling of a recorded feed, and `quakectl serve`, which runs
+one node per process, with a Dockerfile and a 5-node docker compose
+cluster. Later items are listed in order in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ![Real output of quakectl run and quakectl bench](docs/quakectl-run.png)
@@ -800,6 +801,50 @@ R=3 read and an R=3 query with a replica down, a bad box and an unknown
 route, and checks every resulting line, including the hint
 (`quakemesh_hints_*`) and read-repair (`quakemesh_read_repair_*`) counters.
 
+### One node per process: `quakectl serve` and docker compose
+
+`quakectl serve -id n1 -addr :7001 -peers n1=http://n1:7001,n2=http://n2:7001,...`
+runs one node: the same API server, quorum coordinator, hinted handoff, read
+repair, gossip and anti-entropy as the in-process cluster, talking to the
+other processes over HTTP. Every node gets the same `-peers` list (its own
+entry is optional), and the ring holds every listed node. `-n`, `-w` and
+`-r` set the quorums (default 3, 2, 2); `-gossip-every` (500ms),
+`-ae-every` (5s) and `-hint-every` (100ms) set the background loops. SIGINT
+or SIGTERM shuts the server down cleanly.
+
+The `Dockerfile` builds a static binary in `golang:1.22-alpine` and copies
+it, with the committed extract, into `distroless/static-debian12:nonroot`;
+the image is 15.2 MB on disk (3.28 MB compressed content, as `docker images`
+reports it). `docker-compose.yml` starts five nodes, `n1` to `n5`, published
+on `localhost:7001` to `7005`:
+
+```sh
+docker compose up -d --build
+QUAKEMESH_CLUSTER=http://localhost:7001,http://localhost:7002,http://localhost:7003,http://localhost:7004,http://localhost:7005 \
+  go test -count=1 -run TestExternalCluster -v ./cmd/quakectl
+docker compose down
+```
+
+`TestExternalCluster` waits until every node sees all five alive, writes
+the first 100 events of the extract through the nodes in turn, quorum-reads
+each through a different node, and waits for 300 stored copies (N=3). On a
+fresh compose cluster here the copies landed as n1 87, n2 26, n3 66, n4 35
+and n5 86, the same on three fresh starts. CI builds the image, starts the
+cluster and runs this test on every push and pull request.
+
+`TestServeReplicatesBetweenProcesses` starts two real serve processes (the
+test binary re-runs itself as `quakectl serve`) with N=2, W=2: a write
+through n1 is acked by both and n2's own store holds it. Then n2 stops, a
+write through n1 misses W=2 and is hinted, and n2 restarts with an empty
+store: the hint brings back the second event and anti-entropy the first.
+
+By hand on the compose cluster after that test: with `docker compose stop
+n2`, n1 listed n2 as dead 1.53 s and 1.64 s after the stop returned (two
+runs). After `docker compose start n2`, n1 saw it alive again at
+incarnation 1 after 0.96 s, and the restarted, empty n2 held its 26 records
+again 1.32 s after the start, pushed by its co-replicas' anti-entropy
+(n1 9, n3 2, n5 15).
+
 ## How to run
 
 Needs Go 1.22 or newer. No other dependencies.
@@ -816,6 +861,9 @@ go run ./cmd/quakectl chaos -seed 1 -runs 50          # 50 seeds, p50/p99 and lo
 go run ./cmd/quakectl poll -polls 2 -every 10s       # live USGS feed (network needed)
 go run ./cmd/quakectl load -hours 24                 # upstream requests by polling strategy (recorded feed, no network)
 
+go run ./cmd/quakectl serve -id n1 -addr :7001 -peers n1=http://localhost:7001,n2=http://localhost:7002 -n 2
+docker compose up -d --build        # 5 nodes on localhost:7001-7005
+
 go run ./cmd/fetchusgs              # re-download the extract (network needed)
 scripts/screenshot.sh /path/to/chrome   # re-render docs/quakectl-run.png
 ```
@@ -825,9 +873,17 @@ the 50-seed chaos test without `-race`, 20 seconds of fuzzing on the
 GeoJSON parser, `quakectl run` with and without `-derived`, the seed 7
 `quakectl chaos` scenario, one simulated hour of `quakectl load` and one
 round of `quakectl bench` on every push
-and pull request.
+and pull request. A second job builds the Docker image, starts the 5-node
+compose cluster and runs `TestExternalCluster` against it.
 
 ## Limitations
+
+- `quakectl serve` keeps the ring fixed to the `-peers` list: gossip marks
+  a stopped node dead, but nothing rebalances, so writes for its tiles need
+  W of the other owners and leave hints for it. Adding a node means
+  restarting every node with a new list. Stores and hints are in memory, so
+  a restarted container comes back empty and relies on hints and
+  anti-entropy to refill.
 
 - The chaos transport refuses partitioned or crashed messages at send time;
   a message already delayed when a partition starts is still delivered. A
