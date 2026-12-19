@@ -74,45 +74,108 @@ correct event set, and how fast?
 
 ## Architecture
 
+Every box is a package in this repository; every edge label between nodes is
+a route from `Server.routes` in `internal/api/server.go`.
+`readme_test.go` fails if a package under `internal/` or `cmd/` is missing
+from the diagram or the package table, or if a route in the diagram or the
+route table is not one the server registers.
+
 ```mermaid
 flowchart LR
-    USGS[(USGS FDSN query<br/>Jan 2024, M2.5+)] -->|cmd/fetchusgs| X[testdata extract<br/>1,000 events]
-    X --> P[ingest<br/>GeoJSON parse, tile]
-    P --> RP[replay<br/>time order, per-tile queues]
-    RP -->|PUT /events/id<br/>to tile primary| N1
-
-    subgraph cluster [in-process cluster, real HTTP on loopback]
-      N1[node n1<br/>api + coordinator + store]
-      N2[node n2]
-      N3[node n3]
-      N4[node n4]
-      N5[node n5]
+    subgraph sources [USGS, public domain]
+      FDSN[(FDSN query<br/>Jan 2024, M2.5+)]
+      LIVE[(all_day.geojson<br/>past-day feed)]
     end
 
-    N1 -->|PUT /replica/events/id<br/>wait for W acks| N2
-    N1 -->|PUT /replica/events/id| N3
-    RING[ring<br/>tile -> N owners] -.-> N1
-    Q[quakectl run / bench] -->|GET /events/id?tile=<br/>R replies| N4
+    FDSN -->|cmd/fetchusgs| X[testdata and data extracts]
+    X --> ING[ingest<br/>GeoJSON parse, ids, 1-degree tile, bbox]
+    ING --> RP[replay<br/>origin-time order, per-tile queues]
+    LIVE -->|If-Modified-Since, backoff,<br/>Retry-After on 429| FEED[feed<br/>one Poller per node,<br/>keeps its primary tiles]
+    RP -->|PUT /events/id| API
+    FEED -->|PUT /events/id| API
+
+    subgraph NODE [one node: cluster in-process, or quakectl serve per process]
+      API[api<br/>Server routes, Client, /metrics]
+      COORD[replicate<br/>quorum W and R, hinted handoff,<br/>read repair, write gate]
+      ST[store<br/>LWW by updated time,<br/>id-alias merge, tile index]
+      RING[ring<br/>128 vnodes, tile to N owners]
+      GS[gossip<br/>SWIM probes, suspect, dead,<br/>incarnation refute]
+      RB[rebalance<br/>ring follows gossip view,<br/>tile handoff]
+      AE[antientropy<br/>Merkle tree per co-replica pair]
+      API --> COORD --> ST
+      RING -.owners.-> COORD
+      GS -->|members not dead| RB
+      RB -->|new ring under the gate| RING
+      AE --> ST
+    end
+
+    COORD -->|PUT /replica/events/id<br/>writes, hints, read repair| PEERS[other nodes]
+    COORD -->|GET /replica/events/id| PEERS
+    API -->|GET /replica/query| PEERS
+    RB -->|PUT /replica/events/id<br/>records of moved tiles| PEERS
+    GS -->|POST /gossip/ping<br/>POST /gossip/ping-req| PEERS
+    AE -->|GET /merkle/peer<br/>children, leaves| PEERS
+
+    CH[chaos<br/>seeded Net: drop, delay, reorder,<br/>partition, crash, restart] -.wraps replica, gossip<br/>and anti-entropy transports.-> PEERS
+    SC[scenario<br/>split, writes, crash, heal,<br/>rounds to equal roots] --> CH
+    SC --> CL[cluster<br/>N nodes on loopback ports]
+    CL --> NODE
+
+    Q[cmd/quakectl<br/>run, bench, chaos, poll, load, replay,<br/>serve, status, top] --> RP
+    Q --> FEED
+    Q --> SC
+    Q --> CL
+    Q -->|GET /cluster/status, GET /query| API
+    Q --> STATS[stats<br/>nearest-rank p50, p99]
 ```
+
+The code paths behind the diagram:
+
+- **Writes.** `replay` (the extract) and `feed` (the live poller) send
+  `PUT /events/{id}`. The receiving node's `replicate.Coordinator` looks up
+  the tile's N owners on the `ring`, sends `PUT /replica/events/{id}` to each
+  and answers after W acknowledgements. Every write holds the `Gate` until
+  all its puts finish.
+- **Hinted handoff.** A replica that misses a write gets a hint in the
+  coordinator's bounded queue; `RunHandoff` resends it with the same
+  `PUT /replica/events/{id}` once the replica answers again.
+- **Reads and read repair.** `GET /events/{id}` asks the owners with
+  `GET /replica/events/{id}`, returns the newest of the first R replies and
+  pushes that copy to replicas that answered older or empty.
+  `GET /query` gathers `GET /replica/query` from a quorum of each covered
+  tile's owners and filters after merging.
+- **Gossip and rebalancing.** `gossip.Node.Run` probes a member per round
+  with `POST /gossip/ping`, and through helpers with
+  `POST /gossip/ping-req` when that fails. `rebalance` puts every member that
+  is not dead on the ring, switches the ring under the write gate, and old
+  owners send the records of each moved tile to its new owners.
+- **Anti-entropy.** `antientropy.Node.Run` compares the Merkle tree over
+  the tiles two co-replicas share, top-down through
+  `GET /merkle/{peer}`, `/children` and `/leaves`, and moves only the
+  differing records with the replica routes.
+- **Chaos.** `chaos.Net` wraps the replica `Transport`, the gossip
+  `Transport` and the anti-entropy `Peer` of an in-process `cluster`, so
+  `scenario` (and `quakectl chaos`) can partition, crash and restart nodes
+  with a seed and replay the same faults.
 
 | Package | Responsibility |
 |---|---|
-| `cmd/fetchusgs` | Download the USGS query and write the trimmed extract |
-| `internal/ingest` | Parse and validate GeoJSON features, normalise ids, map to tiles |
-| `internal/ring` | Consistent-hash ring with virtual nodes |
-| `internal/store` | Per-node LWW store with id-alias merging and a tile index |
-| `internal/replicate` | Quorum write fan-out and quorum reads over a `Transport` interface; bounded hinted handoff; read repair |
+| `cmd/fetchusgs` | Download the USGS FDSN query and write the trimmed extract (`testdata/` 1,000 events, `data/` the full month) |
+| `cmd/quakectl` | `run` (replay and verify), `bench` (latency), `chaos` (partition, heal and crash scenarios), `poll` (live feed into the cluster), `load` (upstream requests by polling strategy), `replay` (extract into a running cluster), `serve` (one node per process), `status` (one node's view) and `top` (live ring ownership, node table and Merkle-root agreement) |
+| `internal/ingest` | Parse and validate GeoJSON features, normalise ids, map to 1-degree tiles, bounding boxes (antimeridian-crossing included) |
+| `internal/replay` | Feed events in origin-time order through each tile's primary; derived older single-network versions; duplicate counts before and after id merging |
+| `internal/feed` | Poll the USGS summary feed: If-Modified-Since from the last parsed body's Last-Modified, doubling backoff on errors, 5xx, 429 and malformed bodies (Retry-After honoured), a `Keep` filter for a node's primary tiles (`PrimaryOf`), `OwnsFeed` (the ring owner of a feed polls it), and a counting server that replays a recorded past-day feed at a simulated time |
+| `internal/api` | Node HTTP routes in one table (`Server.routes`), the client nodes use to call each other, `/metrics` counters and the per-ring-version ownership cache behind `/cluster/status` |
+| `internal/replicate` | Quorum write fan-out and quorum reads over a `Transport` interface; bounded hinted handoff (`RunHandoff`); read repair; the write `Gate` that ring changes wait behind |
+| `internal/store` | Per-node LWW store (USGS `updated` time, then node id, then event id) with id-alias merging and a tile index |
+| `internal/ring` | Consistent-hash ring with 128 virtual nodes per member; each tile's ordered list of N owners |
 | `internal/gossip` | SWIM-style membership: round-robin probes, ping-req through helpers, suspect and dead states with incarnation numbers, refutation and rejoin |
 | `internal/rebalance` | Ring membership from the gossip view (every member not dead); on a change, the tiles whose owner set changed are handed from their live old owners to the owners they gained, and dropped by nodes that lost them |
 | `internal/antientropy` | Merkle tree per pair of co-replicas over their shared tiles; top-down comparison and transfer of only the differing records |
-| `internal/api` | Node HTTP routes and the client nodes use to call each other |
-| `internal/cluster` | Start N nodes in one process, each on its own loopback port |
-| `internal/replay` | Feed events in origin-time order through each tile's primary |
-| `internal/chaos` | Seeded fault-injecting `Transport` for replica, gossip and anti-entropy messages: drop, delay, reorder, partition, crash and restart |
-| `internal/scenario` | Seeded split, divergent writes, crash, heal and round-by-round convergence on an HTTP cluster; measures divergence, rounds to equal Merkle roots and lost acknowledged writes |
-| `internal/feed` | Poll the USGS summary feed: If-Modified-Since from the last parsed body's Last-Modified, doubling backoff on errors, 5xx, 429 and malformed bodies (Retry-After honoured), a Keep filter for a node's primary tiles, `OwnsFeed` (the ring owner of a feed polls it), and a counting server that replays a recorded past-day feed at a simulated time |
+| `internal/cluster` | Start N nodes in one process, each on its own loopback port, with optional transport wrappers for chaos |
+| `internal/chaos` | Seeded fault-injecting `Net` for replica, gossip and anti-entropy messages: drop, delay, reorder, partition, crash and restart |
+| `internal/scenario` | Seeded split, divergent writes, crash, heal and round-by-round convergence on an HTTP cluster; measures divergence, rounds to equal Merkle roots, lost acknowledged writes, and answered and stale reads at R=1 and R=2 during the split |
 | `internal/stats` | Nearest-rank percentiles for the measurements |
-| `cmd/quakectl` | `run` (replay and verify), `bench` (latency) and `chaos` (partition, heal and crash scenarios) `poll` (live feed into the cluster), `load` (upstream requests by polling strategy), `serve` (one node per process), `status` (one node's view) and `top` (live ring ownership, node table and Merkle-root agreement) |
 
 Node API:
 
