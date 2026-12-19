@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/AadarshM17/quake-mesh/internal/gossip"
 	"github.com/AadarshM17/quake-mesh/internal/ingest"
 	"github.com/AadarshM17/quake-mesh/internal/replicate"
 )
@@ -95,6 +97,34 @@ func BenchmarkQuorumRead(b *testing.B) {
 		ev := evs[i%len(evs)]
 		if _, err := cl.Client.ReadEvent(ctx, cl.Nodes[i%5].URL, ev.Tile, ev.ID); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+// With StartGossip on wall-clock timers and no faults, every node keeps
+// every member alive at incarnation 0 and its rounds advance.
+func TestStartGossipKeepsHealthyClusterAlive(t *testing.T) {
+	cl, err := Start(Options{Nodes: 4, Config: replicate.DefaultConfig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	cl.StartGossip(5 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
+	for cl.Node("n4").Gossip.Round() < 20 {
+		if time.Now().After(deadline) {
+			t.Fatal("gossip rounds did not advance")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for _, n := range cl.Nodes {
+		for _, m := range n.Gossip.Members() {
+			if m.State != gossip.Alive || m.Incarnation != 0 {
+				t.Fatalf("%s sees %+v", n.ID, m)
+			}
+		}
+		if st := n.Gossip.Stats(); st.Acks != st.Pings {
+			t.Fatalf("%s: %+v", n.ID, st)
 		}
 	}
 }

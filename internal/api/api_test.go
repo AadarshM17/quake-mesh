@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/AadarshM17/quake-mesh/internal/antientropy"
+	"github.com/AadarshM17/quake-mesh/internal/gossip"
 	"github.com/AadarshM17/quake-mesh/internal/ingest"
 	"github.com/AadarshM17/quake-mesh/internal/replicate"
 	"github.com/AadarshM17/quake-mesh/internal/ring"
@@ -258,5 +259,91 @@ func TestMerkleRoutes(t *testing.T) {
 	}
 	if _, err := c.Root(ctx, "off", "n2"); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("anti-entropy off: %v", err)
+	}
+}
+
+func TestGossipRoutes(t *testing.T) {
+	ids := []string{"n1", "n2", "n3"}
+	client := NewClient(nil, nil)
+	urls := map[string]string{}
+	nodes := map[string]*gossip.Node{}
+	for _, id := range ids {
+		coord := &replicate.Coordinator{Self: id, Ring: ring.New(64, ids...), Local: store.New(), Transport: client, Config: replicate.DefaultConfig}
+		g := gossip.New(id, ids, client, gossip.Config{Seed: 1})
+		srv := httptest.NewServer((&Server{Coord: coord, Gossip: g}).Handler())
+		t.Cleanup(srv.Close)
+		client.SetPeer(id, srv.URL)
+		urls[id], nodes[id] = srv.URL, g
+	}
+	ctx := context.Background()
+
+	// A ping that says n2 is suspect makes n2 refute in its ack.
+	ack, err := client.Ping(ctx, "n2", gossip.Message{From: "n1", Members: []gossip.Member{{ID: "n2", State: gossip.Suspect}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ack.From != "n2" || len(ack.Members) != 3 || ack.Members[1] != (gossip.Member{ID: "n2", State: gossip.Alive, Incarnation: 1}) {
+		t.Fatalf("ack %+v", ack)
+	}
+	// n1 asks n3 to ping n2 for it; n3 learns n2's new incarnation on the way.
+	if _, err := client.PingReq(ctx, "n3", "n2", gossip.Message{From: "n1"}); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := nodes["n3"].Member("n2"); m.Incarnation != 1 {
+		t.Fatalf("n3 sees n2 as %+v", m)
+	}
+	// A target that does not answer is a 504 from the helper.
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	client.SetPeer("gone", srv.URL)
+	if _, err := client.PingReq(ctx, "n3", "gone", gossip.Message{From: "n1"}); err == nil || !strings.Contains(err.Error(), "504") {
+		t.Fatalf("ping-req to a closed target: %v", err)
+	}
+	resp, err := http.Post(urls["n1"]+"/gossip/ping-req", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("ping-req without target: %d", resp.StatusCode)
+	}
+	resp, err = http.Post(urls["n1"]+"/gossip/ping", "application/json", strings.NewReader(`{"members":[{"id":"n2","state":"gone"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("ping with a bad state: %d", resp.StatusCode)
+	}
+
+	// One round on each node, then /cluster/status shows the view.
+	for _, id := range ids {
+		nodes[id].Tick(ctx)
+	}
+	st, err := client.Status(ctx, urls["n1"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Membership) != 3 || st.Membership[1].Incarnation != 1 || st.Gossip == nil || st.Gossip.Rounds != 1 || st.Gossip.Acks != 1 {
+		t.Fatalf("status membership %+v gossip %+v", st.Membership, st.Gossip)
+	}
+}
+
+func TestGossipOffIs404(t *testing.T) {
+	tc := newTestCluster(t, "n1")
+	resp, err := http.Post(tc.servers["n1"].URL+"/gossip/ping", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("got %d", resp.StatusCode)
+	}
+	st, err := tc.client.Status(context.Background(), tc.servers["n1"].URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Membership != nil || st.Gossip != nil {
+		t.Fatalf("gossip section without gossip: %+v", st)
 	}
 }

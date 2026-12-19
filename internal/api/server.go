@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/AadarshM17/quake-mesh/internal/antientropy"
+	"github.com/AadarshM17/quake-mesh/internal/gossip"
 	"github.com/AadarshM17/quake-mesh/internal/ingest"
 	"github.com/AadarshM17/quake-mesh/internal/replicate"
 	"github.com/AadarshM17/quake-mesh/internal/store"
@@ -28,8 +29,10 @@ type Server struct {
 	Coord *replicate.Coordinator
 	// AE, if set, serves the Merkle trees co-replicas compare during
 	// anti-entropy.
-	AE  *antientropy.Node
-	Log *slog.Logger
+	AE *antientropy.Node
+	// Gossip, if set, answers membership pings and ping-reqs.
+	Gossip *gossip.Node
+	Log    *slog.Logger
 }
 
 // Status is the body of GET /cluster/status.
@@ -48,6 +51,10 @@ type Status struct {
 	// AntiEntropy counts this node's Merkle-tree syncs with co-replicas;
 	// absent when anti-entropy is not set up.
 	AntiEntropy *antientropy.Stats `json:"antiEntropy,omitempty"`
+	// Membership is this node's gossip view: every member's state and
+	// incarnation. Absent when gossip is off.
+	Membership []gossip.Member `json:"membership,omitempty"`
+	Gossip     *gossip.Stats   `json:"gossip,omitempty"`
 }
 
 // Handler returns the routing table.
@@ -62,6 +69,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /merkle/{peer}", s.merkleRoot)
 	mux.HandleFunc("GET /merkle/{peer}/children", s.merkleChildren)
 	mux.HandleFunc("GET /merkle/{peer}/leaves", s.merkleLeaves)
+	mux.HandleFunc("POST /gossip/ping", s.gossipPing)
+	mux.HandleFunc("POST /gossip/ping-req", s.gossipPingReq)
 	return mux
 }
 
@@ -168,7 +177,48 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 		as := s.AE.Stats()
 		st.AntiEntropy = &as
 	}
+	if s.Gossip != nil {
+		st.Membership = s.Gossip.Members()
+		gs := s.Gossip.Stats()
+		st.Gossip = &gs
+	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) gossipPing(w http.ResponseWriter, r *http.Request) {
+	if s.Gossip == nil {
+		writeErr(w, http.StatusNotFound, "gossip is off")
+		return
+	}
+	var m gossip.Message
+	if !decode(w, r, &m) {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.Gossip.HandlePing(m))
+}
+
+// gossipPingReq pings ?target= for the sender. 504 when the target does not
+// ack, so the sender can tell a silent target from a silent helper.
+func (s *Server) gossipPingReq(w http.ResponseWriter, r *http.Request) {
+	if s.Gossip == nil {
+		writeErr(w, http.StatusNotFound, "gossip is off")
+		return
+	}
+	target := r.URL.Query().Get("target")
+	if target == "" {
+		writeErr(w, http.StatusBadRequest, "target query parameter is required")
+		return
+	}
+	var m gossip.Message
+	if !decode(w, r, &m) {
+		return
+	}
+	ack, err := s.Gossip.HandlePingReq(r.Context(), target, m)
+	if err != nil {
+		writeErr(w, http.StatusGatewayTimeout, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ack)
 }
 
 // MerkleRoot is the body of GET /merkle/{peer}: this node's tree over the
