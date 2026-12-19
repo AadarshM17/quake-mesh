@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/AadarshM17/quake-mesh/internal/replay"
 )
 
 const fixturePath = "../../testdata/usgs_2024-01_m2.5_first1000.geojson"
@@ -32,6 +34,9 @@ func TestRunReplaysFixture(t *testing.T) {
 	}
 	if ingested != 1000 || stored != 3000 || tiles != 64800 {
 		t.Fatalf("ingested=%d stored=%d tiles=%d", ingested, stored, tiles)
+	}
+	if rep.DupsBefore.Duplicates != 0 || rep.DupsAfter != (replay.Dups{Records: 3000, Quakes: 3000}) {
+		t.Fatalf("dups before %+v after %+v", rep.DupsBefore, rep.DupsAfter)
 	}
 	if !strings.Contains(out.String(), "verify:  1000/1000") {
 		t.Fatalf("output:\n%s", out.String())
@@ -72,6 +77,15 @@ func TestRunDerivedEndsInPlainState(t *testing.T) {
 	if derived.State != plain.State || derived.Aliases != plain.Aliases || derived.Copies != plain.Copies {
 		t.Fatalf("final states differ: plain %s (%d aliases), derived %s (%d aliases)",
 			plain.State, plain.Aliases, derived.State, derived.Aliases)
+	}
+	// Keyed by id alone, the 620 derived versions would add 321 records (299
+	// of them reuse the real event's id); id merging leaves none.
+	if derived.DupsBefore != (replay.Dups{Records: 1321, Quakes: 1000, Duplicates: 321}) ||
+		derived.DupsAfter != (replay.Dups{Records: 3000, Quakes: 3000}) {
+		t.Fatalf("dups before %+v after %+v", derived.DupsBefore, derived.DupsAfter)
+	}
+	if !strings.Contains(out.String(), "dups:    without id merging 1321 records for 1000 quakes, 321 duplicates (24.3%); stored: 0 duplicates in 3000 records on 5 nodes (0.0%)") {
+		t.Fatalf("dups line:\n%s", out.String())
 	}
 	if !strings.Contains(out.String(), "DERIVED, not USGS data") {
 		t.Fatalf("derived output is not labelled:\n%s", out.String())

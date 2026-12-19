@@ -29,8 +29,10 @@ type runReport struct {
 	PerNode      map[string]int
 	StoredByNode map[string]int
 	PrimaryTiles map[string]int
-	Aliases      int    // ids resolving to another event's record, summed over nodes
-	State        string // sha256 over every node's records, in node order
+	Aliases      int         // ids resolving to another event's record, summed over nodes
+	DupsBefore   replay.Dups // records a store keyed by event id alone would hold for the writes
+	DupsAfter    replay.Dups // records the node stores hold, summed over nodes
+	State        string      // sha256 over every node's records, in node order
 }
 
 func runCmd(args []string, out io.Writer) (*runReport, error) {
@@ -90,10 +92,20 @@ func runCmd(args []string, out io.Writer) (*runReport, error) {
 	for _, t := range ingest.AllTiles() {
 		res.PrimaryTiles[cl.Ring.Primary(string(t))]++
 	}
+	group, _ := replay.Quakes(writes)
+	res.DupsBefore = replay.WithoutMerging(writes)
 	for _, nd := range cl.Nodes {
 		st := nd.Store.Stats()
 		res.StoredByNode[nd.ID] = st.Events
 		res.Aliases += st.Aliases
+		var held []ingest.Event
+		for _, rec := range nd.Store.All() {
+			held = append(held, rec.Event)
+		}
+		d := replay.Held(held, group)
+		res.DupsAfter.Records += d.Records
+		res.DupsAfter.Quakes += d.Quakes
+		res.DupsAfter.Duplicates += d.Duplicates
 	}
 	res.State = stateHash(cl)
 
@@ -112,6 +124,9 @@ func runCmd(args []string, out io.Writer) (*runReport, error) {
 	}
 	tw.Flush()
 	fmt.Fprintf(out, "copies:  %d replica copies (%.2f per event)\n", res.Copies, float64(res.Copies)/float64(max(res.Events, 1)))
+	b, a := res.DupsBefore, res.DupsAfter
+	fmt.Fprintf(out, "dups:    without id merging %d records for %d quakes, %d duplicates (%.1f%%); stored: %d duplicates in %d records on %d nodes (%.1f%%)\n",
+		b.Records, b.Quakes, b.Duplicates, 100*b.Rate(), a.Duplicates, a.Records, len(cl.Nodes), 100*a.Rate())
 	fmt.Fprintf(out, "verify:  %d/%d quorum reads returned the replayed revision\n", res.Verified, res.Events)
 	fmt.Fprintf(out, "state:   %d aliases, sha256 %s\n", res.Aliases, res.State[:16])
 	if res.Failed > 0 || res.Verified != res.Events {
