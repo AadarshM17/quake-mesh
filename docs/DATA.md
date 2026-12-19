@@ -50,6 +50,16 @@ same GeoJSON layout as the query above, so the same parser reads both, and
 the poller tests serve the committed extract as a stand-in feed. No key or
 sign-in is needed; requests carry the User-Agent `quake-mesh-feed/0.1`.
 
+## Recorded feed
+
+`quakectl load` serves a past-day feed rebuilt from the committed extract
+(`feed.Recording`): at a simulated time t it holds the extract's events with
+origin time in the 24 hours before t. It is derived from the historical
+query, not a capture of the live feed, and nothing new is downloaded or
+committed for it. The extract's events run from 2024-01-01 00:03:15 to
+2024-01-16 15:36:40 UTC; the default start is 2024-01-02 00:00 UTC, and
+one simulated hour from there sees 115 distinct events.
+
 ## Re-fetching
 
 ```sh

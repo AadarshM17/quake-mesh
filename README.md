@@ -13,8 +13,10 @@ chaos`, which runs seeded partition, heal and crash scenarios and measures
 convergence, lost writes, and read availability and stale reads at R=1
 against R=2 during the split, and `quakectl poll`, which polls the live
 USGS feed with If-Modified-Since and backoff, each node keeping only the
-events in its primary tiles. Later items, such as an upstream-load
-comparison and a multi-process deployment, are listed in order in
+events in its primary tiles, and `quakectl load`, which counts the feed
+requests and events transferred by independent, tile-filtered and
+feed-owned polling of a recorded feed. Later items, such as a
+multi-process deployment, are listed in order in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ![Real output of quakectl run and quakectl bench](docs/quakectl-run.png)
@@ -93,9 +95,9 @@ flowchart LR
 | `internal/replay` | Feed events in origin-time order through each tile's primary |
 | `internal/chaos` | Seeded fault-injecting `Transport` for replica, gossip and anti-entropy messages: drop, delay, reorder, partition, crash and restart |
 | `internal/scenario` | Seeded split, divergent writes, crash, heal and round-by-round convergence on an HTTP cluster; measures divergence, rounds to equal Merkle roots and lost acknowledged writes |
-| `internal/feed` | Poll the USGS summary feed: If-Modified-Since from the last parsed body's Last-Modified, doubling backoff on errors, 5xx, 429 and malformed bodies (Retry-After honoured), and a Keep filter for a node's primary tiles |
+| `internal/feed` | Poll the USGS summary feed: If-Modified-Since from the last parsed body's Last-Modified, doubling backoff on errors, 5xx, 429 and malformed bodies (Retry-After honoured), a Keep filter for a node's primary tiles, `OwnsFeed` (the ring owner of a feed polls it), and a counting server that replays a recorded past-day feed at a simulated time |
 | `internal/stats` | Nearest-rank percentiles for the measurements |
-| `cmd/quakectl` | `run` (replay and verify), `bench` (latency) and `chaos` (partition, heal and crash scenarios) and `poll` (live feed into the cluster) |
+| `cmd/quakectl` | `run` (replay and verify), `bench` (latency) and `chaos` (partition, heal and crash scenarios) `poll` (live feed into the cluster) and `load` (upstream requests by polling strategy) |
 
 Node API:
 
@@ -663,11 +665,74 @@ Each of the 201 events was written once, through its tile's primary, and a
 quorum read returned it; no event was written by two pollers. The
 second round cost five 304s and no bodies. Tile ownership removes the
 duplicate writes, not the duplicate downloads: the feed is one file for the
-whole world, so each node still fetches it. Measuring that upstream load
-against independent pollers is the next roadmap item.
+whole world, so each node still fetches it. The next section measures that.
 `TestPollKeepsEachEventOnce` and `TestPollBacksOffAfter429` in
 `cmd/quakectl` run the command against a stand-in feed that serves the
 committed extract; CI does not contact USGS.
+
+### Upstream load: owned polling against independent pollers
+
+The design claims that tile ownership cuts the requests a cluster sends to
+USGS by about 5x for 5 nodes. `quakectl load` measures it without touching
+USGS. `feed.Recording` rebuilds a past-day feed from the committed extract:
+at a simulated time t it holds the events whose origin time is in the 24
+hours before t, and its `Last-Modified` is the last time an event entered or
+left that window. `feed.FeedServer` serves it on loopback, answers 304 to a
+current `If-Modified-Since`, and counts every request by status with the
+events and bytes in each 200 body. Only the clock is simulated: every poll
+is a real `feed.Poller` request over HTTP, and the pollers run one at a
+time in simulated-time order, so a run repeats exactly. Every poller polls
+every minute and the 5 nodes start 12 s apart. Three strategies run against
+the same recording, each with a fresh server:
+
+- `independent`: 5 pollers each fetch the feed and keep every event, as 5
+  servers that know nothing of each other would.
+- `tile-filtered`: what `quakectl poll` does. Every node fetches the feed
+  and writes only the events in its primary tiles through a quorum write.
+- `feed-owned`: the feed URL is one key on the ring (`feed.OwnsFeed`), so
+  only its primary polls; it writes every event through a quorum write and
+  the coordinator routes each one to its tile's replicas. The other nodes
+  check ownership every interval and send nothing.
+
+`go run ./cmd/quakectl load` (1 simulated hour from 2024-01-02 00:00 UTC,
+run on 2026-12-19):
+
+```
+mode           pollers  requests  per hour  200  304  events transferred  bytes    copies kept  distinct  quorum writes    verified
+independent    5        300       300.0     43   257  4803                2520288  575          115       -                -
+tile-filtered  5        300       300.0     43   257  4803                2520288  115          115       924 (0 failed)   115/115
+feed-owned     1        60        60.0      9    51   1005                527358   115          115       1005 (0 failed)  115/115
+independent / feed-owned: 5.00x requests per hour, 4.78x events transferred, 4.78x bytes
+```
+
+`go run ./cmd/quakectl load -hours 24` (same start):
+
+```
+mode           pollers  requests  per hour  200  304   events transferred  bytes     copies kept  distinct  quorum writes     verified
+independent    5        7200      300.0     835  6365  70762               37238980  885          177       -                 -
+tile-filtered  5        7200      300.0     835  6365  70762               37238980  177          177       14123 (0 failed)  177/177
+feed-owned     1        1440      60.0      168  1272  14295               7522599   177          177       14295 (0 failed)  177/177
+independent / feed-owned: 5.00x requests per hour, 4.95x events transferred, 4.95x bytes
+```
+
+The 5x holds for requests, but only for feed-owned polling. Tile filtering
+alone, which is what roadmap item 10 built, sends exactly as many requests
+and downloads exactly as many events as independent pollers; what it saves
+is storage, one kept copy of each event instead of five (115 against 575).
+Feed ownership saves both. Events transferred fall by 4.78x over one hour
+and 4.95x over a day rather than exactly 5x because the owner and the
+staggered independent pollers poll at different seconds and so catch a
+slightly different number of feed changes. The feed owner rewrites the whole
+window after every 200, so it sends more quorum writes than the
+tile-filtered nodes (14,295 against 14,123 over the day), almost all of
+them no-op merges of an unchanged revision.
+
+`internal/feed` tests check the window and `Last-Modified` on a hand-built
+recording, the counter (a 200, a 304, a 200 after a new event and a 405,
+then a reset) and the 1,000-event recording; `TestLoadCountsUpstreamRequests`
+in `cmd/quakectl` checks that one simulated hour costs 300, 300 and 60
+requests, that every strategy sees the same events, and that the feed-owned
+writes all read back.
 
 ## How to run
 
@@ -683,6 +748,7 @@ go run ./cmd/quakectl chaos --seed 7 --partition 2/3  # one scenario with its ti
 go run ./cmd/quakectl chaos -seed 1 -runs 50          # 50 seeds, p50/p99 and lost writes
 
 go run ./cmd/quakectl poll -polls 2 -every 10s       # live USGS feed (network needed)
+go run ./cmd/quakectl load -hours 24                 # upstream requests by polling strategy (recorded feed, no network)
 
 go run ./cmd/fetchusgs              # re-download the extract (network needed)
 scripts/screenshot.sh /path/to/chrome   # re-render docs/quakectl-run.png
@@ -691,7 +757,8 @@ scripts/screenshot.sh /path/to/chrome   # re-render docs/quakectl-run.png
 CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
 the 50-seed chaos test without `-race`, 20 seconds of fuzzing on the
 GeoJSON parser, `quakectl run` with and without `-derived`, the seed 7
-`quakectl chaos` scenario and one round of `quakectl bench` on every push
+`quakectl chaos` scenario, one simulated hour of `quakectl load` and one
+round of `quakectl bench` on every push
 and pull request.
 
 ## Limitations
@@ -754,6 +821,12 @@ and pull request.
   fetches the full feed once. Backoff has no jitter, so nodes that fail
   together retry together. `quakectl poll` runs a fixed number of polls and
   does not yet run inside a long-lived node.
+- Feed-owned polling exists only in `quakectl load`; `quakectl poll` still
+  has every node fetch the feed. The load measurement uses a feed rebuilt
+  from the historical extract (labelled as recorded, not a capture of the
+  live feed, which changes every minute rather than only when an event
+  enters or leaves), and it does not crash the feed owner, so the takeover
+  by the next ring owner is not measured.
 - All nodes run in one process on loopback. There is no multi-process or
   container deployment yet, and latency numbers do not include a real network.
 - Tile ownership is uneven at 128 virtual nodes (up to 17% over fair share in
