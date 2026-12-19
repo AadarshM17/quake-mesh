@@ -10,6 +10,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Release v1.0.0 with binaries ([#46]).
 
+### Changed
+
+- `internal/scenario` (behind `quakectl chaos`) is split up: config defaults and checks in `config.go`, one method per phase (choices, healthy writes, split writes, heal, converge) in `scenario.go`, and the measurements in `measure.go`. Every seed gives the same results and timeline as before. ([#51])
+
 ### Fixed
 
 - CI: the docker job builds from `mirror.gcr.io/library/golang:1.22-alpine` (the Dockerfile's `GO_IMAGE` build arg, default `golang:1.22-alpine`) instead of Docker Hub, pulls its base images with retries and retries `docker compose build`, so a Docker Hub timeout on the runner no longer fails the job.
@@ -100,3 +104,4 @@ request per roadmap item.
 [#45]: https://github.com/AadarshM17/quake-mesh/pull/45
 [#46]: https://github.com/AadarshM17/quake-mesh/pull/46
 [#50]: https://github.com/AadarshM17/quake-mesh/pull/50
+[#51]: https://github.com/AadarshM17/quake-mesh/pull/51
