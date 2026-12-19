@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -218,6 +219,18 @@ func TestTopAndStatusOnLiveCluster(t *testing.T) {
 		t.Errorf("-n 1 frame clears the screen")
 	}
 	if !strings.Contains(frame, "ring v1 (from n1)  N=3 W=2 R=2") || !strings.Contains(frame, "MERKLE  10/10 pairs agree\n") {
+		// The footer names the pairs without an answer but not why; ask
+		// again and log each pair's error so a failure can be diagnosed.
+		pm := map[string]string{}
+		for _, n := range cl.Nodes {
+			pm[n.ID] = n.URL
+		}
+		v := collect(ctx, api.NewClient(&http.Client{Timeout: 30 * time.Second}, pm), pm, time.Now())
+		for _, p := range v.Pairs {
+			if p.Err != "" {
+				t.Logf("pair %s-%s: %s", p.A, p.B, p.Err)
+			}
+		}
 		t.Fatalf("frame:\n%s", frame)
 	}
 	for _, n := range cl.Nodes {
