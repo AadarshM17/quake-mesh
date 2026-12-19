@@ -9,6 +9,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Release v1.0.0 with binaries ([#46]).
+- `docs/WORKED_EXAMPLE.md`, linked from the README: one real event (the M7.5 Noto earthquake) worked through its tile, ring owners, multi-network merge and the W=2/R=2 quorum overlap, with numbers a reader can check by hand; `TestWorkedExample` fails when the page and the code disagree.
 
 ### Changed
 

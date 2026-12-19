@@ -231,3 +231,10 @@ func overlaps(a, b []string) bool {
 	}
 	return false
 }
+
+// TestReadmeLinksWorkedExample keeps the page reachable from the README.
+func TestReadmeLinksWorkedExample(t *testing.T) {
+	if !strings.Contains(readFile(t, "README.md"), "]("+workedExample+")") {
+		t.Errorf("README.md does not link %s", workedExample)
+	}
+}

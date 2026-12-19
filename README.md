@@ -77,6 +77,13 @@ correct event set, and how fast?
   depends only on which records a store has seen, not their order (tested by
   shuffling the extract five ways, and by `testing/quick` properties below).
 
+[docs/WORKED_EXAMPLE.md](docs/WORKED_EXAMPLE.md) walks one real event, the
+M7.5 Noto earthquake (`us6000m0xl`), through these steps in numbers you can
+check by hand: its tile, its three owners on the ring, how its three network
+reports fold into one record in either order, and why W=2 and R=2 always
+overlap. `go test -run TestWorkedExample -v .` recomputes every number on
+that page.
+
 ## Architecture
 
 Every box is a package in this repository; every edge label between nodes is
