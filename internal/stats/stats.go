@@ -37,3 +37,12 @@ func Mean(ds []time.Duration) time.Duration {
 	}
 	return sum / time.Duration(len(ds))
 }
+
+// PercentileInt is Percentile for counts such as protocol rounds.
+func PercentileInt(xs []int, p float64) int {
+	ds := make([]time.Duration, len(xs))
+	for i, x := range xs {
+		ds[i] = time.Duration(x)
+	}
+	return int(Percentile(ds, p))
+}
