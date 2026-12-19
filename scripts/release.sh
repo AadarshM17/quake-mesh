@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Cross-builds quakectl and fetchusgs for every release target, stamps each
-# binary with the version, packs one archive per target into dist/ and writes
-# SHA256SUMS. Usage: scripts/release.sh v1.0.0
+# binary with the version, packs one archive per target (with the README,
+# CHANGELOG and the committed extract, so `quakectl run` works from the
+# unpacked directory) into dist/ and writes SHA256SUMS. Usage: scripts/release.sh v1.0.0
 # TARGETS overrides the target list, e.g. TARGETS="linux/amd64" for one.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -30,6 +31,8 @@ for target in $targets; do
       -o "$dir/$cmd$ext" "./cmd/$cmd"
   done
   cp README.md CHANGELOG.md "$dir/"
+  mkdir -p "$dir/testdata"
+  cp testdata/usgs_2024-01_m2.5_first1000.geojson "$dir/testdata/"
   if [ "$goos" = windows ]; then
     (cd "$dist" && zip -qr "$name.zip" "$name")
   else

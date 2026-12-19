@@ -50,7 +50,7 @@ jobs:
           tar -C "$RUNNER_TEMP" -xzf "dist/$dir.tar.gz"
           "$RUNNER_TEMP/$dir/quakectl" version | tee /dev/stderr | grep -qx "quakectl $GITHUB_REF_NAME"
           "$RUNNER_TEMP/$dir/fetchusgs" -version | grep -qx "fetchusgs $GITHUB_REF_NAME"
-          "$RUNNER_TEMP/$dir/quakectl" run -data testdata/usgs_2024-01_m2.5_first1000.geojson
+          cd "$RUNNER_TEMP/$dir" && ./quakectl run
 
       - uses: actions/upload-artifact@v4
         with:

@@ -91,10 +91,20 @@ func TestReleaseScriptBuildsVersionedBinaries(t *testing.T) {
 			t.Errorf("%s %s printed %q, want %q", c.cmd, c.flag, got, want)
 		}
 	}
-	for _, f := range []string{"README.md", "CHANGELOG.md"} {
+	for _, f := range []string{"README.md", "CHANGELOG.md", "testdata/usgs_2024-01_m2.5_first1000.geojson"} {
 		if _, err := os.Stat(filepath.Join(bin, name, f)); err != nil {
 			t.Errorf("archive lacks %s", f)
 		}
+	}
+	// The default -data path resolves inside the unpacked directory.
+	run := exec.Command("./quakectl", "run")
+	run.Dir = filepath.Join(bin, name)
+	out, err := run.CombinedOutput()
+	if err != nil {
+		t.Fatalf("quakectl run from the archive: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "verify:  1000/1000 quorum reads returned the replayed revision") {
+		t.Errorf("quakectl run from the archive did not verify 1000/1000:\n%s", out)
 	}
 }
 
