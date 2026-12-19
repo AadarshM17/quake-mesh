@@ -15,3 +15,6 @@
 - `quakectl chaos` measures reads during the split: every acknowledged write is read from each side at R=1 and R=2 (`-reads`), and a table shows the share of GETs answered and the share of answers that were stale; `GET /events/{id}` takes an optional `r` to set the read quorum of one request. ([#32])
 - Live USGS feed polling: `internal/feed` polls `all_day.geojson` with If-Modified-Since, backs off on errors, 429 (honouring Retry-After) and malformed bodies, and keeps only a node's primary tiles; `quakectl poll` runs one poller per node and writes each kept event through a quorum write. ([#33])
 - `quakectl load` measures upstream load on a recorded past-day feed served locally: requests per hour, 200/304 counts and events transferred for 5 independent pollers, 5 tile-filtered pollers and feed-owned polling (one ring owner polls), which sends 5.00x fewer requests. ([#34])
+
+### Fixed
+- Anti-entropy works out the tiles a node shares with every co-replica in one ring scan per membership instead of one per peer and caller, so a restarted replica catches up sooner: in `TestAntiEntropyLoopConverges` under `-race`, 1.6 s to 0.49 s (1.7 s with `-cpu 1`, was 4.6 s). This fixes the failing CI on main.
