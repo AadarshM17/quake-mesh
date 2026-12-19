@@ -28,7 +28,7 @@ comes with its own tests.
 17. Results on the full January 2024 month. Done.
 18. Updated architecture diagram and module table. Done.
 19. CHANGELOG.md and a README CI badge. Done.
-20. "What I learned" and "Next steps" in the README.
+20. "What I learned" and "Next steps" in the README. Done.
 21. v1.0.0 release with binaries.
 
 Rules that carry over: every number in the README comes from a command in this
