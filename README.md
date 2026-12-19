@@ -21,9 +21,11 @@ feed-owned polling of a recorded feed, and `quakectl serve`, which runs
 one node per process, with a Dockerfile and a 5-node docker compose
 cluster, and `quakectl status` and `quakectl top`, which print one node's
 view and a live cluster view, with screenshots of `top` and of the chaos
-timeline captured by a script. Later items are listed in order in
-[docs/ROADMAP.md](docs/ROADMAP.md), and changes by version in
-[CHANGELOG.md](CHANGELOG.md).
+timeline captured by a script. The roadmap in
+[docs/ROADMAP.md](docs/ROADMAP.md) is complete as of v1.0.0; changes by
+version are in [CHANGELOG.md](CHANGELOG.md), and each `v*` tag publishes
+binaries of `quakectl` and `fetchusgs` for linux, darwin and windows on the
+GitHub releases page.
 
 ![Real output of quakectl run and quakectl bench](docs/quakectl-run.png)
 
@@ -1142,7 +1144,19 @@ agreeing, then every node alive with no lag, 10/10 pairs and 3,000 copies.
 
 ## How to run
 
-Needs Go 1.22 or newer. No other dependencies.
+Release archives (`quake-mesh_<tag>_<os>_<arch>.tar.gz`, `.zip` on windows)
+hold `quakectl` and `fetchusgs` for linux, darwin and windows on amd64 and
+arm64, built with no cgo and checked against `SHA256SUMS`, along with the
+README, the CHANGELOG and the committed 1,000-event extract, so the commands
+run from the unpacked directory without Go:
+
+```sh
+./quakectl version                  # quakectl v1.0.0
+./quakectl run                      # replay testdata/ into 5 nodes and verify
+./fetchusgs -limit 0 -out data/usgs_2024-01_m2.5.geojson   # the full month (network needed)
+```
+
+From source, everything needs Go 1.22 or newer and nothing else.
 
 ```sh
 go test -race ./...                 # unit, HTTP and end-to-end tests
@@ -1168,6 +1182,8 @@ go run ./cmd/quakectl run -data data/usgs_2024-01_m2.5.geojson -derived  # repla
 go test -run FullMonth ./cmd/quakectl                                  # full-month checks (skipped without the file)
 scripts/screenshot.sh /path/to/chrome   # re-render docs/quakectl-run.png
 scripts/demo-screenshots.sh [/path/to/chrome]  # re-capture docs/quakectl-top.png and docs/quakectl-chaos.png (Docker needed)
+scripts/release.sh v1.0.0           # the release archives and SHA256SUMS in dist/
+scripts/release-notes.sh v1.0.0     # that version's CHANGELOG section
 ```
 
 CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the race-enabled tests,
@@ -1181,6 +1197,14 @@ frame of `quakectl top`, and runs `scripts/demo-screenshots.sh --text-only`.
 A third job fetches the full January 2024 month from USGS and runs the
 full-month tests and `quakectl run`, `run -derived`, the seed 7 `chaos`
 scenario and one round of `bench` on it.
+
+The release workflow (`.github/workflows/release.yml`) runs on every `v*`
+tag: it runs vet and the race-enabled tests, builds the six archives with
+`scripts/release.sh`, runs the linux/amd64 `quakectl version`, `fetchusgs
+-version` and `quakectl run` from the unpacked archive, and publishes a GitHub release
+whose notes are the tag's CHANGELOG section; a tag with a suffix, such as
+`v1.0.0-rc.1`, publishes a pre-release, which is how the workflow is tested
+before the real tag. It refuses a tag whose version has no CHANGELOG heading.
 
 ## Limitations
 
@@ -1319,7 +1343,6 @@ with the command that produced it.
 
 In rough order, each starting from a limitation listed above:
 
-- Tag v1.0.0 and publish binaries from CI (the last roadmap item).
 - Let `quakectl serve` rebalance: rebuild the ring from the gossip view
   instead of the fixed `-peers` list, and agree across processes on when to
   switch, which the in-process write gate does not cover.

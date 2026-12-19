@@ -6,7 +6,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-19
+
+The first release: a leaderless store for USGS earthquake events with quorum
+replication, hinted handoff, read repair, Merkle-tree anti-entropy, SWIM-style
+gossip, ring rebalancing, a seeded chaos harness, live feed polling, box
+queries, metrics, an OpenAPI spec, one node per process and a 5-node docker
+compose cluster. Measured results, each with its command in the README's
+Results section: on the full January 2024 month (2,249 USGS events), 150
+seeded partition, heal and crash runs lost 0 of 176,401 acknowledged writes;
+during the splits R=2 reads never returned a stale answer, while R=1 answered
+79.5% to 94.7% of reads and 20.9% to 37.8% of its answers were stale; the
+replay stored 0 duplicates, also with 851 derived duplicate reports mixed in;
+and feed-owned polling sent 5.00x fewer requests to USGS than independent
+pollers.
+
 ### Added
+- Release binaries: on every `v*` tag, `.github/workflows/release.yml` runs the race tests, builds `quakectl` and `fetchusgs` for linux, darwin and windows (amd64 and arm64) with `scripts/release.sh`, smoke-tests the linux binaries and publishes the archives (each with the 1,000-event extract, so `quakectl run` works unpacked), `SHA256SUMS` and this version's CHANGELOG section as a GitHub release (a pre-release for a tag such as `v1.0.0-rc.1`); `quakectl version` and `fetchusgs -version` print the tag.
 - `internal/chaos`: a seeded fault-injecting transport that drops, delays and reorders replica messages, partitions nodes into groups and crashes and restarts nodes; `cluster.Options.WrapTransport` installs it in the HTTP cluster. ([#22])
 - Hinted handoff: a coordinator keeps a bounded queue of writes a replica missed and redelivers them when the replica answers again; `/cluster/status` reports pending, stored, delivered and dropped hints. ([#23])
 - Read repair: after a quorum read, the coordinator pushes the newest record to replicas that replied with an older or missing copy; `/cluster/status` reports repair counts under `readRepair`. ([#24])
